@@ -9,7 +9,7 @@ import Foundation
 ///
 /// let machine = try FaceCheck.makeChallengeMachine()   // observe machine.state in the UI
 /// let result = try await FaceCheck.verify(
-///     subjectId: "person_01",
+///     email: "persona@ejemplo.com",
 ///     camera: makeCameraController(viewController: host),
 ///     machine: machine
 /// )
@@ -44,8 +44,8 @@ import Foundation
 /// ### Threading
 ///
 /// ``initialize(_:)`` is expected once, from app startup, before any other call.
-/// ``enroll(subjectId:camera:machine:grant:overwrite:ine:)`` and
-/// ``verify(subjectId:camera:machine:compareWith:)`` are `nonisolated async` and safe
+/// ``enroll(email:camera:machine:grant:overwrite:ine:)`` and
+/// ``verify(email:camera:machine:compareWith:)`` are `nonisolated async` and safe
 /// to call from any actor; each runs its own independent session, though sharing
 /// one ``CameraController`` between concurrent sessions is not.
 public enum FaceCheck {
@@ -162,7 +162,73 @@ public enum FaceCheck {
         )
     }
 
-    /// Registers a subject ID's reference face: run a liveness session, then upload.
+    public static func enrollmentModelProfiles() async throws -> ModelProfileCatalog {
+        try await requireState().api.enrollmentModelProfiles()
+    }
+
+    /// Reads canonical tenant identity and applies an optional in-memory color override.
+    /// Name, icon and message always remain the values supplied by the server.
+    public static func branding(
+        refresh: Bool = false,
+        override: FaceCheckBrandingOverride? = nil
+    ) async throws -> FaceCheckBranding {
+        try await requireState().api.branding(refresh: refresh, override: override)
+    }
+
+    public static func prepareEnrollment(
+        subjectId: String,
+        modelProfileId: String,
+        documentPolicy: DocumentCapturePolicy = .faceOnly,
+        location: LocationContext
+    ) async throws -> EnrollmentSession {
+        let state = try requireState()
+        let descriptor = try await state.api.createLivenessSession(
+            operation: "enroll",
+            subjectId: subjectId,
+            requestedModelProfileId: modelProfileId,
+            requestedDocumentPolicy: documentPolicy,
+            location: location
+        )
+        return EnrollmentSession(descriptor: descriptor, api: state.api, config: state.config)
+    }
+
+    public static func prepareVerification(
+        subjectId: String,
+        location: LocationContext
+    ) async throws -> VerificationSession {
+        let state = try requireState()
+        let descriptor = try await state.api.createLivenessSession(
+            operation: "verify",
+            subjectId: subjectId,
+            requestedModelProfileId: nil,
+            requestedDocumentPolicy: .faceOnly,
+            location: location
+        )
+        return VerificationSession(descriptor: descriptor, api: state.api, config: state.config)
+    }
+
+    public static func attachIdentityDocument(
+        subjectId: String,
+        document: IdentityDocument,
+        location: LocationContext,
+        grant: String? = nil
+    ) async throws -> EnrollResult {
+        try await requireState().api.attachIdentityDocument(
+            subjectId: subjectId,
+            document: document,
+            location: location,
+            grant: grant
+        )
+    }
+
+    public static func validateIneFront(
+        subjectId: String,
+        front: Data
+    ) async throws -> IneFrontValidationResult {
+        try await requireState().api.validateIneFront(subjectId: subjectId, front: front)
+    }
+
+    /// Register `subjectId`'s reference face: run a liveness session, then upload.
     ///
     /// - Parameters:
     ///   - camera: supplies frames and the still; see ``CameraController``.
@@ -170,16 +236,16 @@ public enum FaceCheck {
     ///     builds one internally. It is an optional rather than a defaulted
     ///     expression because a Swift default argument cannot throw.
     ///   - grant: a short-lived token signed by the integrator's own **backend**
-    ///     authorising this subject ID to be enrolled. Required for `lk_live_` keys
+    ///     authorising this address to be enrolled. Required for `lk_live_` keys
     ///     and optional for `lk_test_` ones, because the API key ships inside the
     ///     app and so proves nothing about who the caller is: without a grant,
     ///     anyone who extracts it could bind their face to someone else's
-    ///     subject ID. **The SDK never signs anything** — it receives an
+    ///     address. **The SDK never signs anything** — it receives an
     ///     already-signed grant and forwards it, and the signing secret must
     ///     never reach the device. See
     ///     <https://facecheck.borealnetwork.org/docs/grants>.
-    ///   - overwrite: replace an existing enrollment for this subject ID. Without
-    ///     it an already-enrolled subject fails with
+    ///   - overwrite: replace an existing enrollment for this address. Without
+    ///     it an already-enrolled address fails with
     ///     ``FaceCheckErrorCode/subjectAlreadyEnrolled`` rather than being
     ///     silently replaced. With it, the backend still demands that the new
     ///     selfie match the stored template.
@@ -203,7 +269,6 @@ public enum FaceCheck {
         overwrite: Bool = false,
         ine: Data? = nil
     ) async throws -> EnrollResult {
-        try FaceCheckSubjectId.validate(subjectId)
         let state = try requireState()
         let session = try machine ?? makeChallengeMachine()
         let capture = try await runLivenessSession(
@@ -220,7 +285,27 @@ public enum FaceCheck {
         )
     }
 
-    /// Matches a fresh selfie for a subject ID against what is stored.
+    /// Legacy source-compatible alias. It never emits an `email` multipart field.
+    @available(*, deprecated, message: "Use enroll(subjectId:...). The backend no longer accepts email identity.")
+    public static func enroll(
+        email: String,
+        camera: any CameraController,
+        machine: ChallengeMachine? = nil,
+        grant: String? = nil,
+        overwrite: Bool = false,
+        ine: Data? = nil
+    ) async throws -> EnrollResult {
+        try await enroll(
+            subjectId: email,
+            camera: camera,
+            machine: machine,
+            grant: grant,
+            overwrite: overwrite,
+            ine: ine
+        )
+    }
+
+    /// Match a fresh selfie for `subjectId` against what is stored.
     ///
     /// - Parameter compareWith: which template to match. The backend may raise
     ///   this to a stricter comparison but never lowers it; see ``CompareWith``.
@@ -234,7 +319,6 @@ public enum FaceCheck {
         machine: ChallengeMachine? = nil,
         compareWith: CompareWith = .enrollment
     ) async throws -> VerifyResult {
-        try FaceCheckSubjectId.validate(subjectId)
         let state = try requireState()
         let session = try machine ?? makeChallengeMachine()
         let capture = try await runLivenessSession(
@@ -245,6 +329,22 @@ public enum FaceCheck {
         return try await state.api.verify(
             subjectId: subjectId,
             selfie: capture.still,
+            compareWith: compareWith
+        )
+    }
+
+    /// Legacy source-compatible alias. It never emits an `email` multipart field.
+    @available(*, deprecated, message: "Use verify(subjectId:...). The backend no longer accepts email identity.")
+    public static func verify(
+        email: String,
+        camera: any CameraController,
+        machine: ChallengeMachine? = nil,
+        compareWith: CompareWith = .enrollment
+    ) async throws -> VerifyResult {
+        try await verify(
+            subjectId: email,
+            camera: camera,
+            machine: machine,
             compareWith: compareWith
         )
     }

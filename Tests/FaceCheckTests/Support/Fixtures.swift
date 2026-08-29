@@ -98,6 +98,11 @@ extension LivenessState {
         guard case let .done(evidence) = self else { return nil }
         return evidence
     }
+
+    var asCapturingEvidence: EvidenceRole? {
+        guard case let .capturingEvidence(role) = self else { return nil }
+        return role
+    }
 }
 
 // MARK: - Deterministic randomness

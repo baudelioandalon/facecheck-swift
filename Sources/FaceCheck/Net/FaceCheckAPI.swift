@@ -76,11 +76,17 @@ final class URLSessionTransport: HTTPTransport, Sendable {
     /// from `/verify` is `NOT_ENROLLED`, a result the caller handles rather than
     /// a crash). This is Ktor's `expectSuccess = false`.
     func send(_ request: URLRequest, body: Data) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.upload(
-            for: request,
-            from: body,
-            delegate: redirectBlocker
-        )
+        let data: Data
+        let response: URLResponse
+        if request.httpMethod == "GET", body.isEmpty {
+            (data, response) = try await session.data(for: request, delegate: redirectBlocker)
+        } else {
+            (data, response) = try await session.upload(
+                for: request,
+                from: body,
+                delegate: redirectBlocker
+            )
+        }
         guard let http = response as? HTTPURLResponse else {
             // Unreachable over http(s), but the cast has to exist somewhere and
             // this is the only file that knows URLSession at all.
@@ -262,11 +268,20 @@ struct ResponseDecodingFailure: Error, Sendable, CustomStringConvertible {
 /// requests for no reason.
 final class FaceCheckAPIClient: Sendable {
 
+    private struct CachedBranding: Sendable {
+        let value: FaceCheckBranding
+        let storedAt: Date
+    }
+
     let config: FaceCheckConfig
     let transport: any HTTPTransport
     let boundaryFactory: @Sendable () -> String
     let jitter: @Sendable (ClosedRange<Int64>) -> Int64
     let sleep: @Sendable (_ milliseconds: Int64) async throws -> Void
+    let encryptPayload: @Sendable (Data, RequestEncryptionKey) throws -> EncryptedEnvelope
+    private let cachedEncryptionKey: LockedBox<RequestEncryptionKey?>
+    private let cachedBranding: LockedBox<CachedBranding?>
+    private let now: @Sendable () -> Date
 
     /// - Parameters:
     ///   - transport: nil selects ``URLSessionTransport``. It is not a default
@@ -284,23 +299,31 @@ final class FaceCheckAPIClient: Sendable {
         boundaryFactory: @escaping @Sendable () -> String = FaceCheckAPIClient.makeBoundary,
         jitter: @escaping @Sendable (ClosedRange<Int64>) -> Int64 = { Int64.random(in: $0) },
         sleep: @escaping @Sendable (_ milliseconds: Int64) async throws -> Void
-            = FaceCheckAPIClient.systemSleep
+            = FaceCheckAPIClient.systemSleep,
+        initialEncryptionKey: RequestEncryptionKey? = nil,
+        encryptPayload: @escaping @Sendable (Data, RequestEncryptionKey) throws -> EncryptedEnvelope
+            = RequestEncryption.encrypt,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.config = config
         self.transport = transport ?? URLSessionTransport(config: config)
         self.boundaryFactory = boundaryFactory
         self.jitter = jitter
         self.sleep = sleep
+        self.encryptPayload = encryptPayload
+        self.now = now
+        self.cachedEncryptionKey = LockedBox(initialEncryptionKey)
+        self.cachedBranding = LockedBox(nil)
     }
 
-    /// Registers a subject ID's reference face.
+    /// Registers `subjectId`'s reference face.
     ///
     /// Parts, in this order — the order does not matter to Werkzeug, but sending
     /// the text fields before the files lets a streaming parser reject a bad
     /// subject ID before spooling 10 MB, and keeps a wire diff against the Kotlin SDK
     /// empty:
     ///
-    /// 1. `subjectId` — already canonicalised by ``FaceCheckSubjectId``.
+    /// 1. `subjectId` — the opaque person identifier owned by the integrator.
     /// 2. `grant` — only when non-nil. Not filtered on emptiness, for parity.
     /// 3. `overwrite` — only when true, and then exactly the string `"true"`.
     ///    `parse_bool_flag` accepts only `true/1/yes/false/0/no`, so never
@@ -314,12 +337,12 @@ final class FaceCheckAPIClient: Sendable {
         grant: String? = nil,
         overwrite: Bool = false
     ) async throws -> EnrollResult {
-        try FaceCheckSubjectId.validate(subjectId)
+        try requireValidSubjectId(subjectId)
         // The grant is reported as present/none and never printed: it is a bearer
         // credential good for one enrollment. Image bytes only ever reach a log
         // through `describeBytes`, which reports a size and nothing else.
         FaceCheckLogger.info(
-            "enroll: selfie=\(FaceCheckLogger.describeBytes(selfie.count)) "
+            "enroll: subjectId=present selfie=\(FaceCheckLogger.describeBytes(selfie.count)) "
                 + "ine=\(ine.map { FaceCheckLogger.describeBytes($0.count) } ?? "none") "
                 + "grant=\(grant == nil ? "none" : "present") overwrite=\(overwrite)"
         )
@@ -338,6 +361,23 @@ final class FaceCheckAPIClient: Sendable {
         }
     }
 
+    @available(*, deprecated, message: "Use enroll(subjectId:...). The backend no longer accepts email identity.")
+    func enroll(
+        email: String,
+        selfie: Data,
+        ine: Data? = nil,
+        grant: String? = nil,
+        overwrite: Bool = false
+    ) async throws -> EnrollResult {
+        try await enroll(
+            subjectId: email,
+            selfie: selfie,
+            ine: ine,
+            grant: grant,
+            overwrite: overwrite
+        )
+    }
+
     /// Matches a fresh selfie against what is stored.
     ///
     /// Parts: `subjectId`, `compareWith` (**always** present, even at
@@ -347,15 +387,170 @@ final class FaceCheckAPIClient: Sendable {
         selfie: Data,
         compareWith: CompareWith = .enrollment
     ) async throws -> VerifyResult {
-        try FaceCheckSubjectId.validate(subjectId)
+        try requireValidSubjectId(subjectId)
         FaceCheckLogger.info(
-            "verify: selfie=\(FaceCheckLogger.describeBytes(selfie.count)) compareWith=\(compareWith.wire)"
+            "verify: subjectId=present selfie=\(FaceCheckLogger.describeBytes(selfie.count)) "
+                + "compareWith=\(compareWith.wire)"
         )
         return try await post(Self.verifyPath) { form in
             form.appendField(name: "subjectId", value: subjectId)
             form.appendField(name: "compareWith", value: compareWith.wire)
             form.appendImage(name: "selfie", bytes: selfie)
         }
+    }
+
+    func enrollmentModelProfiles() async throws -> ModelProfileCatalog {
+        try await get(Self.modelProfilesPath)
+    }
+
+    func branding(
+        refresh: Bool = false,
+        override: FaceCheckBrandingOverride? = nil
+    ) async throws -> FaceCheckBranding {
+        let canonical: FaceCheckBranding
+        let currentTime = now()
+        if !refresh,
+           let cached = cachedBranding.value,
+           currentTime.timeIntervalSince(cached.storedAt) >= 0,
+           currentTime.timeIntervalSince(cached.storedAt) < Self.brandingCacheTTL {
+            canonical = cached.value
+        } else {
+            let fetched: FaceCheckBranding = try await get(Self.brandingPath)
+            cachedBranding.withLock { $0 = CachedBranding(value: fetched, storedAt: now()) }
+            canonical = fetched
+        }
+        return canonical.applying(override ?? config.brandingOverride)
+    }
+
+    func createLivenessSession(
+        operation: String,
+        subjectId: String,
+        requestedModelProfileId: String?,
+        requestedDocumentPolicy: DocumentCapturePolicy,
+        location: LocationContext
+    ) async throws -> LivenessSessionDescriptor {
+        try requireValidSubjectId(subjectId)
+        let normalizedOperation = operation.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalizedOperation == "enroll" || normalizedOperation == "verify" else {
+            throw FaceCheckError(code: .invalidConfig, message: "operation debe ser enroll o verify.")
+        }
+        let request = LivenessSessionRequest(
+            operation: normalizedOperation,
+            subjectId: subjectId,
+            protocolVersion: Self.activeLivenessProtocol,
+            sdk: SDKDescriptor(platform: Self.sdkPlatform, version: Self.sdkVersion),
+            locationContext: location,
+            requestedModelProfileId: requestedModelProfileId?.nilIfBlank,
+            requestedDocumentPolicy: requestedDocumentPolicy
+        )
+        let wire: LivenessSessionWire = try await postJSONWithoutRetry(
+            Self.livenessSessionsPath,
+            value: request
+        )
+        let challenges = try wire.challengePlan.map { raw -> ServerChallenge in
+            guard let challenge = ServerChallenge(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
+                throw FaceCheckError(
+                    code: .invalidResponse,
+                    message: "El servidor devolvió un reto de vida no soportado."
+                )
+            }
+            return challenge
+        }
+        return LivenessSessionDescriptor(
+            sessionId: wire.sessionId,
+            subjectId: subjectId,
+            operation: normalizedOperation,
+            expiresAt: wire.expiresAt,
+            modelProfile: wire.modelProfile,
+            protocolVersion: wire.protocolVersion,
+            challengePlan: challenges,
+            capturePolicy: wire.capturePolicy,
+            documentCapturePolicy: wire.documentCapturePolicy
+        )
+    }
+
+    func enroll(
+        session: LivenessSessionDescriptor,
+        evidence: CapturedEvidenceBundle,
+        grant: String? = nil,
+        overwrite: Bool = false,
+        ine: Data? = nil
+    ) async throws -> EnrollResult {
+        try requireSession(session, operation: "enroll")
+        let manifest = try Self.evidenceManifest(evidence)
+        return try await post(Self.enrollPath) { form in
+            form.appendField(name: "subjectId", value: session.subjectId)
+            form.appendField(name: "livenessSessionId", value: session.sessionId)
+            form.appendField(name: "modelProfileId", value: session.modelProfileId)
+            form.appendField(name: "evidenceManifest", value: manifest)
+            if let grant { form.appendField(name: "grant", value: grant) }
+            if overwrite { form.appendField(name: "overwrite", value: "true") }
+            for (index, item) in evidence.images.enumerated() {
+                form.appendImage(
+                    name: "evidence_\(index)",
+                    bytes: item.jpeg.bytes,
+                    filename: "evidence_\(index).jpg"
+                )
+            }
+            if let ine { form.appendImage(name: "ine", bytes: ine) }
+        }
+    }
+
+    func verify(
+        session: LivenessSessionDescriptor,
+        evidence: CapturedEvidenceBundle,
+        compareWith: CompareWith = .enrollment
+    ) async throws -> VerifyResult {
+        try requireSession(session, operation: "verify")
+        let manifest = try Self.evidenceManifest(evidence)
+        return try await post(Self.verifyPath) { form in
+            form.appendField(name: "subjectId", value: session.subjectId)
+            form.appendField(name: "livenessSessionId", value: session.sessionId)
+            form.appendField(name: "evidenceManifest", value: manifest)
+            form.appendField(name: "compareWith", value: compareWith.wire)
+            for (index, item) in evidence.images.enumerated() {
+                form.appendImage(
+                    name: "evidence_\(index)",
+                    bytes: item.jpeg.bytes,
+                    filename: "evidence_\(index).jpg"
+                )
+            }
+        }
+    }
+
+    func attachIdentityDocument(
+        subjectId: String,
+        document: IdentityDocument,
+        location: LocationContext,
+        grant: String? = nil
+    ) async throws -> EnrollResult {
+        try requireValidSubjectId(subjectId)
+        let locationJSON = try Self.encodeJSONString(location)
+        return try await post(Self.attachInePath) { form in
+            form.appendField(name: "subjectId", value: subjectId)
+            form.appendField(name: "locationContext", value: locationJSON)
+            if let grant { form.appendField(name: "grant", value: grant) }
+            form.appendImage(name: "ineFront", bytes: document.front, filename: "ineFront.jpg")
+            form.appendImage(name: "ineBack", bytes: document.back, filename: "ineBack.jpg")
+        }
+    }
+
+    func validateIneFront(subjectId: String, front: Data) async throws -> IneFrontValidationResult {
+        try requireValidSubjectId(subjectId)
+        guard !front.isEmpty else { throw FaceCheckError(code: .emptyFile) }
+        return try await post(Self.validateIneFrontPath) { form in
+            form.appendField(name: "subjectId", value: subjectId)
+            form.appendImage(name: "ineFront", bytes: front, filename: "ineFront.jpg")
+        }
+    }
+
+    @available(*, deprecated, message: "Use verify(subjectId:...). The backend no longer accepts email identity.")
+    func verify(
+        email: String,
+        selfie: Data,
+        compareWith: CompareWith = .enrollment
+    ) async throws -> VerifyResult {
+        try await verify(subjectId: email, selfie: selfie, compareWith: compareWith)
     }
 
     /// Invalidates the transport. This is what ``FaceCheck/shutdown()`` calls.
@@ -376,7 +571,7 @@ final class FaceCheckAPIClient: Sendable {
     /// invalidated by ``close()``, so it maps to ``FaceCheckErrorCode/networkError``.
     private func post<T: Decodable & Sendable>(
         _ path: String,
-        parts: (inout MultipartFormData) -> Void
+        parts: (inout RequestParts) -> Void
     ) async throws -> T {
         let endpoint = config.endpoint(path)
         guard let url = URL(string: endpoint) else {
@@ -386,26 +581,21 @@ final class FaceCheckAPIClient: Sendable {
             )
         }
 
-        // Encoded once and reused across attempts: the bytes are identical every
-        // time, and re-encoding a 20 MB body per retry would be pure waste.
-        var form = MultipartFormData(boundary: boundaryFactory())
-        parts(&form)
-        let body = form.encode()
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        // Per request rather than in `httpAdditionalHeaders`, so it is obvious at
-        // the point of use who authenticates what.
-        request.setValue(config.apiKey, forHTTPHeaderField: Self.apiKeyHeader)
-        request.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
-        // Harmless, and it keeps content-negotiating proxies from guessing.
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        // `httpBody` stays nil: the body travels through `upload(for:from:)`, and
-        // Content-Length is URLSession's to compute.
+        var requestParts = RequestParts()
+        parts(&requestParts)
 
         var attempt = 0
         while true {
             try Task.checkCancellation()
+            let encryptionKey = try await requestEncryptionKey()
+            let form = try encryptedForm(requestParts, key: encryptionKey)
+            let body = form.encode()
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue(config.apiKey, forHTTPHeaderField: Self.apiKeyHeader)
+            request.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
 
             let data: Data
             let response: HTTPURLResponse
@@ -454,9 +644,138 @@ final class FaceCheckAPIClient: Sendable {
             }
 
             let error = Self.faceCheckError(from: data, httpStatus: status)
+            if error.code == .encryptionKeyStale {
+                cachedEncryptionKey.withLock { $0 = nil }
+            }
             FaceCheckLogger.warn("\(path) rejected: \(error.code.rawValue) \(error.message)")
             throw error
         }
+    }
+
+    private func get<T: Decodable & Sendable>(_ path: String) async throws -> T {
+        let endpoint = config.endpoint(path)
+        guard let url = URL(string: endpoint) else {
+            throw FaceCheckError(code: .invalidConfig, message: "baseUrl no produce una URL válida: \(endpoint)")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue(config.apiKey, forHTTPHeaderField: Self.apiKeyHeader)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, response) = try await transport.send(request, body: Data())
+            if (200..<300).contains(response.statusCode) {
+                return try decodeBody(data, status: response.statusCode)
+            }
+            throw Self.faceCheckError(from: data, httpStatus: response.statusCode)
+        } catch let error as FaceCheckError {
+            throw error
+        } catch {
+            throw try Self.transportFailure(error)
+        }
+    }
+
+    private func postJSONWithoutRetry<T: Decodable & Sendable, Body: Encodable>(
+        _ path: String,
+        value: Body
+    ) async throws -> T {
+        let endpoint = config.endpoint(path)
+        guard let url = URL(string: endpoint) else {
+            throw FaceCheckError(code: .invalidConfig, message: "baseUrl no produce una URL válida: \(endpoint)")
+        }
+        let key = try await requestEncryptionKey()
+        let plaintext = try Self.encodeJSON(value)
+        let wrapper = EncryptedJSONRequest(
+            keyId: key.keyId,
+            encryptedPayload: try encryptPayload(plaintext, key)
+        )
+        let body = try Self.encodeJSON(wrapper)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(config.apiKey, forHTTPHeaderField: Self.apiKeyHeader)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, response) = try await transport.send(request, body: body)
+            if (200..<300).contains(response.statusCode) {
+                return try decodeBody(data, status: response.statusCode)
+            }
+            let error = Self.faceCheckError(from: data, httpStatus: response.statusCode)
+            if error.code == .encryptionKeyStale { cachedEncryptionKey.withLock { $0 = nil } }
+            throw error
+        } catch let error as FaceCheckError {
+            throw error
+        } catch {
+            throw try Self.transportFailure(error)
+        }
+    }
+
+    private func requestEncryptionKey() async throws -> RequestEncryptionKey {
+        if let cached = cachedEncryptionKey.value { return cached }
+        let fetched: RequestEncryptionKey = try await get(Self.encryptionKeyPath)
+        cachedEncryptionKey.withLock { current in
+            if current == nil { current = fetched }
+        }
+        return cachedEncryptionKey.value ?? fetched
+    }
+
+    private func encryptedForm(_ parts: RequestParts, key: RequestEncryptionKey) throws -> MultipartFormData {
+        var form = MultipartFormData(boundary: boundaryFactory())
+        form.appendField(name: "encryptionKeyId", value: key.keyId)
+        for field in parts.fields {
+            let envelope = try encryptPayload(Data(field.value.utf8), key)
+            form.appendField(name: field.name, value: try Self.encodeJSONString(envelope))
+        }
+        for file in parts.files {
+            let envelope = try encryptPayload(file.bytes, key)
+            form.appendFile(
+                name: file.name,
+                filename: "\(file.filename).json",
+                contentType: "application/json",
+                bytes: try Self.encodeJSON(envelope)
+            )
+        }
+        return form
+    }
+
+    private func requireValidSubjectId(_ subjectId: String) throws {
+        guard SubjectId.isValid(subjectId) else { throw FaceCheckError(code: .invalidSubjectId) }
+    }
+
+    private func requireSession(_ session: LivenessSessionDescriptor, operation: String) throws {
+        guard session.operation == operation, session.protocolVersion == Self.activeLivenessProtocol else {
+            throw FaceCheckError(
+                code: .livenessSessionMismatch,
+                message: "La sesión de liveness no coincide con esta solicitud."
+            )
+        }
+    }
+
+    private static func evidenceManifest(_ evidence: CapturedEvidenceBundle) throws -> String {
+        try encodeJSONString(
+            evidence.images.enumerated().map { index, item in
+                EvidenceManifestItem(
+                    index: index,
+                    role: item.role.rawValue,
+                    width: item.jpeg.width,
+                    height: item.jpeg.height,
+                    sha256: item.sha256
+                )
+            }
+        )
+    }
+
+    private static func encodeJSON<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        do {
+            return try encoder.encode(value)
+        } catch {
+            throw FaceCheckError(code: .encryptedRequestInvalid, underlying: error)
+        }
+    }
+
+    private static func encodeJSONString<T: Encodable>(_ value: T) throws -> String {
+        String(decoding: try encodeJSON(value), as: UTF8.self)
     }
 
     /// Classifies a transport-layer failure, and rethrows a real cancellation.
@@ -612,6 +931,69 @@ final class FaceCheckAPIClient: Sendable {
     static let apiKeyHeader = "X-Api-Key"
     static let enrollPath = "enroll"
     static let verifyPath = "verify"
+    static let attachInePath = "attachIne"
+    static let validateIneFrontPath = "validateIneFront"
+    static let encryptionKeyPath = "encryptionKey"
+    static let modelProfilesPath = "modelProfiles?operation=enroll"
+    static let brandingPath = "branding"
+    static let livenessSessionsPath = "livenessSessions"
+    static let activeLivenessProtocol = "active-liveness-v1"
+    static let sdkPlatform = "swift"
+    static let sdkVersion = "1.1.0"
+    static let brandingCacheTTL: TimeInterval = 300
     static let httpServerError = 500
     static let maxBackoffMs: Int64 = 8_000
+}
+
+private struct RequestParts {
+    struct Field {
+        let name: String
+        let value: String
+    }
+
+    struct File {
+        let name: String
+        let bytes: Data
+        let filename: String
+    }
+
+    var fields: [Field] = []
+    var files: [File] = []
+
+    mutating func appendField(name: String, value: String) {
+        fields.append(Field(name: name, value: value))
+    }
+
+    mutating func appendImage(name: String, bytes: Data, filename: String? = nil) {
+        files.append(File(name: name, bytes: bytes, filename: filename ?? "\(name).jpg"))
+    }
+}
+
+private struct SDKDescriptor: Encodable {
+    let platform: String
+    let version: String
+}
+
+private struct LivenessSessionRequest: Encodable {
+    let operation: String
+    let subjectId: String
+    let protocolVersion: String
+    let sdk: SDKDescriptor
+    let locationContext: LocationContext
+    let requestedModelProfileId: String?
+    let requestedDocumentPolicy: DocumentCapturePolicy
+}
+
+private struct EvidenceManifestItem: Encodable {
+    let index: Int
+    let role: String
+    let width: Int
+    let height: Int
+    let sha256: String
+}
+
+private extension String {
+    var nilIfBlank: String? {
+        trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : self
+    }
 }

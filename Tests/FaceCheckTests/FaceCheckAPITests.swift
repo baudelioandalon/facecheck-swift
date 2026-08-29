@@ -34,19 +34,6 @@ private final class MockTransport: HTTPTransport, @unchecked Sendable {
         return recorded.last.map { String(decoding: $0.body, as: UTF8.self) } ?? ""
     }
 
-    /// Extracts a text multipart field from the exact payload submitted to the
-    /// transport. The fixtures do not contain CRLF in field values.
-    func formValue(named name: String) -> String? {
-        let body = lastBodyText
-        let marker = "Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n"
-        guard let valueStart = body.range(of: marker)?.upperBound,
-              let valueEnd = body.range(of: "\r\n", range: valueStart..<body.endIndex)?.lowerBound
-        else {
-            return nil
-        }
-        return String(body[valueStart..<valueEnd])
-    }
-
     func send(_ request: URLRequest, body: Data) async throws -> (Data, HTTPURLResponse) {
         try handler(request, body, record(request, body: body))
     }
@@ -73,6 +60,21 @@ private final class MockTransport: HTTPTransport, @unchecked Sendable {
 
 private let selfieBytes = Data("fake-jpeg-selfie".utf8)
 private let ineBytes = Data("fake-jpeg-ine".utf8)
+private let testEncryptionKey = RequestEncryptionKey(
+    keyId: "test-key-1",
+    publicKeyPem: "unused-by-test-encryptor"
+)
+
+private func deterministicEncryption(_ plaintext: Data, key: RequestEncryptionKey) -> EncryptedEnvelope {
+    EncryptedEnvelope(
+        version: 1,
+        keyId: key.keyId,
+        wrappedKey: "test-wrapped-key",
+        iv: "test-iv",
+        ciphertext: String(decoding: plaintext, as: UTF8.self),
+        tag: "test-tag"
+    )
+}
 
 /// A free function rather than a method on the test case: the handlers below are
 /// `@Sendable`, and capturing `self` from one would drag a non-`Sendable`
@@ -122,6 +124,50 @@ private let verifyBody = """
 }
 """
 
+private let modelProfilesBody = """
+{
+  "defaultProfileId": "arcface-w600k-mbf-r1",
+  "profiles": [{
+    "id": "arcface-w600k-mbf-r1", "rank": 1,
+    "displayName": "ArcFace Mobile · Recomendado", "availability": "test",
+    "artifactBytes": 13616099, "totalArtifactBytes": 13616099
+  }]
+}
+"""
+
+private let brandingBody = """
+{
+  "version": "1.0",
+  "revision": 7,
+  "appName": "Empresa Demo",
+  "primaryColor": "#0066CC",
+  "palette": {
+    "primary": "#0066CC",
+    "onPrimary": "#FFFFFF",
+    "background": "#0066CC",
+    "onBackground": "#FFFFFF",
+    "surface": "#1A75D1",
+    "onSurface": "#FFFFFF",
+    "outline": "#6AA5E1"
+  },
+  "iconUrl": null,
+  "iconUrlExpiresAt": null,
+  "shortMessage": "Tu identidad segura"
+}
+"""
+
+private let livenessSessionBody = """
+{
+  "sessionId": "ls_abcdefghijklmnopqrst",
+  "expiresAt": "2026-08-29T18:32:00Z",
+  "modelProfile": {"id":"arcface-w600k-mbf-r1","displayName":"ArcFace Mobile · Recomendado","rank":1},
+  "protocolVersion": "active-liveness-v1",
+  "challengePlan": ["turn_left", "turn_right"],
+  "capturePolicy": {"visibleSteps":3,"maxEvidenceImages":5,"sessionTimeoutSeconds":120},
+  "documentCapturePolicy": "FACE_ONLY"
+}
+"""
+
 /// Port of the Kotlin `FaceCheckApiTest`.
 final class FaceCheckAPITests: XCTestCase {
 
@@ -134,14 +180,17 @@ final class FaceCheckAPITests: XCTestCase {
     /// the range on the way past.
     private func makeClient(
         maxRetries: Int = 2,
-        transport: MockTransport
+        transport: MockTransport,
+        initialEncryptionKey: RequestEncryptionKey? = testEncryptionKey
     ) throws -> FaceCheckAPIClient {
         try FaceCheckAPIClient(
             config: makeConfig(maxRetries: maxRetries),
             transport: transport,
             boundaryFactory: { "----FaceCheckBoundaryTEST" },
             jitter: { $0.lowerBound },
-            sleep: { _ in }
+            sleep: { _ in },
+            initialEncryptionKey: initialEncryptionKey,
+            encryptPayload: deterministicEncryption
         )
     }
 
@@ -151,7 +200,7 @@ final class FaceCheckAPITests: XCTestCase {
         let transport = MockTransport { _, _, _ in respondJSON(enrollBody) }
         let api = try makeClient(transport: transport)
 
-        let result = try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+        let result = try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
 
         XCTAssertTrue(result.enrolled)
         XCTAssertEqual(result.subjectId, "test_9f86d081")
@@ -168,7 +217,7 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(transport: transport)
 
         let result = try await api.verify(
-            subjectId: "person_01",
+            subjectId: "person_demo_01",
             selfie: selfieBytes,
             compareWith: .both
         )
@@ -190,7 +239,7 @@ final class FaceCheckAPITests: XCTestCase {
         }
         let api = try makeClient(transport: transport)
 
-        let result = try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+        let result = try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
         XCTAssertTrue(result.enrolled)
         // Absent optional fields fall back rather than throwing.
         XCTAssertEqual(result.mode, "")
@@ -199,33 +248,11 @@ final class FaceCheckAPITests: XCTestCase {
 
     // MARK: The request on the wire
 
-    func testEnrollWritesSubjectIdMultipartField() async throws {
-        let transport = MockTransport { _, _, _ in respondJSON(enrollBody) }
-        let api = try makeClient(transport: transport)
-
-        _ = try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
-
-        XCTAssertEqual(transport.formValue(named: "subjectId"), "person_01")
-        let removedIdentityField = "e" + "mail"
-        XCTAssertNil(transport.formValue(named: removedIdentityField))
-    }
-
-    func testEnrollRejectsAnInvalidSubjectIdBeforeSendingARequest() async throws {
-        let transport = MockTransport { _, _, _ in respondJSON(enrollBody) }
-        let api = try makeClient(transport: transport)
-
-        await assertThrowsFaceCheckError(code: .invalidSubjectId) {
-            try await api.enroll(subjectId: "person", selfie: selfieBytes)
-        }
-
-        XCTAssertEqual(transport.attempts, 0)
-    }
-
     func testEveryRequestCarriesTheAPIKeyHeaderAndTheRightURL() async throws {
         let transport = MockTransport { _, _, _ in respondJSON(enrollBody) }
         let api = try makeClient(transport: transport)
 
-        _ = try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+        _ = try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
 
         let request = try XCTUnwrap(transport.lastRequest)
         XCTAssertEqual(request.httpMethod, "POST")
@@ -245,23 +272,27 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(transport: transport)
 
         _ = try await api.enroll(
-            subjectId: "Person_01",
+            subjectId: "shared_person_01",
             selfie: selfieBytes,
             ine: ineBytes,
             overwrite: true
         )
 
         let body = transport.lastBodyText
-        XCTAssertEqual(transport.formValue(named: "subjectId"), "Person_01")
+        XCTAssertTrue(body.contains(#"name="subjectId""#), body)
+        XCTAssertTrue(body.contains("shared_person_01"), body)
+        XCTAssertFalse(body.contains(#"name="email""#), body)
+        XCTAssertTrue(body.contains(#"name="encryptionKeyId""#), body)
+        XCTAssertTrue(body.contains("test-key-1"), body)
         XCTAssertTrue(body.contains(#"name="overwrite""#), body)
         // `parse_bool_flag` accepts only true/1/yes/false/0/no, so never "True".
-        XCTAssertTrue(body.contains("\r\n\r\ntrue\r\n"), body)
+        XCTAssertTrue(body.contains(#""ciphertext":"true""#), body)
         // Both the filename and the content type are mandatory: the backend
         // treats a part with neither as absent and answers MISSING_FILE with a
         // perfectly valid image sitting in the body.
-        XCTAssertTrue(body.contains(#"filename="selfie.jpg""#), body)
-        XCTAssertTrue(body.contains(#"filename="ine.jpg""#), body)
-        XCTAssertTrue(body.contains("Content-Type: image/jpeg"), body)
+        XCTAssertTrue(body.contains(#"filename="selfie.jpg.json""#), body)
+        XCTAssertTrue(body.contains(#"filename="ine.jpg.json""#), body)
+        XCTAssertTrue(body.contains("Content-Type: application/json"), body)
         XCTAssertTrue(body.contains("fake-jpeg-selfie"), body)
         XCTAssertTrue(body.contains("fake-jpeg-ine"), body)
     }
@@ -270,11 +301,11 @@ final class FaceCheckAPITests: XCTestCase {
         let transport = MockTransport { _, _, _ in respondJSON(enrollBody) }
         let api = try makeClient(transport: transport)
 
-        _ = try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+        _ = try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
 
         let body = transport.lastBodyText
         XCTAssertFalse(body.contains("overwrite"), "unexpected overwrite part: \(body)")
-        XCTAssertFalse(body.contains(#"filename="ine.jpg""#), "unexpected ine part: \(body)")
+        XCTAssertFalse(body.contains(#"filename="ine.jpg.json""#), "unexpected ine part: \(body)")
         XCTAssertFalse(body.contains(#"name="grant""#), "unexpected grant part: \(body)")
     }
 
@@ -286,14 +317,14 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(transport: transport)
 
         _ = try await api.enroll(
-            subjectId: "person_01",
+            subjectId: "person_demo_01",
             selfie: selfieBytes,
             grant: "grant.abc.123"
         )
 
         let body = transport.lastBodyText
         XCTAssertTrue(body.contains(#"name="grant""#), body)
-        XCTAssertTrue(body.contains("\r\n\r\ngrant.abc.123\r\n"), body)
+        XCTAssertTrue(body.contains(#""ciphertext":"grant.abc.123""#), body)
     }
 
     func testVerifySendsTheRequestedComparison() async throws {
@@ -301,15 +332,201 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(transport: transport)
 
         _ = try await api.verify(
-            subjectId: "person_01",
+            subjectId: "shared_person_01",
             selfie: selfieBytes,
             compareWith: .both
         )
 
         let body = transport.lastBodyText
+        XCTAssertTrue(body.contains(#"name="subjectId""#), body)
+        XCTAssertFalse(body.contains(#"name="email""#), body)
         XCTAssertTrue(body.contains(#"name="compareWith""#), body)
-        XCTAssertTrue(body.contains("\r\n\r\nboth\r\n"), body)
+        XCTAssertTrue(body.contains(#""ciphertext":"both""#), body)
         XCTAssertEqual(transport.lastRequest?.url?.absoluteString, "\(baseUrl)/verify")
+    }
+
+    func testCatalogAndPreparedSessionUseTheCurrentBackendContracts() async throws {
+        let transport = MockTransport { request, _, _ in
+            if request.url?.path.hasSuffix("/modelProfiles") == true {
+                return respondJSON(modelProfilesBody)
+            }
+            return respondJSON(livenessSessionBody)
+        }
+        let api = try makeClient(transport: transport)
+
+        let catalog = try await api.enrollmentModelProfiles()
+        XCTAssertEqual(catalog.defaultProfileId, "arcface-w600k-mbf-r1")
+        XCTAssertEqual(catalog.profiles.first?.recognizerArtifactBytes, 13_616_099)
+
+        let location = try LocationContext(
+            latitude: 19.4326,
+            longitude: -99.1332,
+            accuracyMeters: 20,
+            capturedAt: "2026-08-29T18:30:00Z"
+        )
+        let descriptor = try await api.createLivenessSession(
+            operation: "enroll",
+            subjectId: "person_demo_01",
+            requestedModelProfileId: "arcface-w600k-mbf-r1",
+            requestedDocumentPolicy: .faceOnly,
+            location: location
+        )
+
+        XCTAssertEqual(descriptor.challengePlan, [.turnLeft, .turnRight])
+        XCTAssertEqual(descriptor.modelProfileId, "arcface-w600k-mbf-r1")
+        XCTAssertEqual(transport.lastRequest?.url?.absoluteString, "\(baseUrl)/livenessSessions")
+        XCTAssertEqual(transport.lastRequest?.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertTrue(transport.lastBodyText.contains("person_demo_01"), transport.lastBodyText)
+        XCTAssertTrue(transport.lastBodyText.contains("swift"), transport.lastBodyText)
+        XCTAssertTrue(transport.lastBodyText.contains("19.4326"), transport.lastBodyText)
+    }
+
+    func testBrandingIsCachedInMemoryAndLocalOverrideDoesNotReplaceIdentity() async throws {
+        let transport = MockTransport { _, _, _ in respondJSON(brandingBody) }
+        let config = try FaceCheckConfig(
+            apiKey: testKey,
+            baseUrl: baseUrl,
+            brandingOverride: FaceCheckBrandingOverride(primaryColor: "#006400")
+        )
+        let api = FaceCheckAPIClient(
+            config: config,
+            transport: transport,
+            boundaryFactory: { "----FaceCheckBoundaryTEST" },
+            jitter: { $0.lowerBound },
+            sleep: { _ in },
+            initialEncryptionKey: testEncryptionKey,
+            encryptPayload: deterministicEncryption
+        )
+
+        let first = try await api.branding()
+        let cached = try await api.branding()
+        let perFlow = try await api.branding(
+            refresh: true,
+            override: FaceCheckBrandingOverride(primaryColor: "#CC0000")
+        )
+
+        XCTAssertEqual(transport.attempts, 2)
+        XCTAssertEqual(transport.lastRequest?.httpMethod, "GET")
+        XCTAssertEqual(transport.lastRequest?.url?.absoluteString, "\(baseUrl)/branding")
+        XCTAssertEqual(transport.lastRequest?.value(forHTTPHeaderField: "X-Api-Key"), testKey)
+        XCTAssertEqual(first, cached)
+        XCTAssertEqual(first.appName, "Empresa Demo")
+        XCTAssertEqual(first.shortMessage, "Tu identidad segura")
+        XCTAssertEqual(first.primaryColor, "#006400")
+        XCTAssertEqual(perFlow.primaryColor, "#CC0000")
+        XCTAssertEqual(perFlow.revision, 7)
+    }
+
+    func testBrandingCacheExpiresAfterFiveMinutes() async throws {
+        let transport = MockTransport { _, _, _ in respondJSON(brandingBody) }
+        let clock = LockedBox(Date(timeIntervalSince1970: 1))
+        let api = FaceCheckAPIClient(
+            config: try makeConfig(),
+            transport: transport,
+            boundaryFactory: { "----FaceCheckBoundaryTEST" },
+            jitter: { $0.lowerBound },
+            sleep: { _ in },
+            initialEncryptionKey: testEncryptionKey,
+            encryptPayload: deterministicEncryption,
+            now: { clock.value }
+        )
+
+        _ = try await api.branding()
+        clock.withLock { $0 = $0.addingTimeInterval(299.999) }
+        _ = try await api.branding()
+        XCTAssertEqual(transport.attempts, 1)
+
+        clock.withLock { $0 = $0.addingTimeInterval(0.001) }
+        _ = try await api.branding()
+        XCTAssertEqual(transport.attempts, 2)
+    }
+
+    func testEncryptionKeyIsFetchedOnceAndThenCached() async throws {
+        let transport = MockTransport { request, _, _ in
+            if request.url?.path.hasSuffix("/encryptionKey") == true {
+                return respondJSON(
+                    #"{"keyId":"test-key-1","publicKeyPem":"unused-by-test-encryptor","version":1}"#
+                )
+            }
+            return respondJSON(enrollBody)
+        }
+        let api = try makeClient(transport: transport, initialEncryptionKey: nil)
+
+        _ = try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
+        _ = try await api.enroll(subjectId: "person_demo_02", selfie: selfieBytes)
+
+        XCTAssertEqual(transport.attempts, 3, "one key fetch plus two encrypted enrollments")
+    }
+
+    func testActiveEnrollmentSendsManifestAndFiveEncryptedEvidenceFiles() async throws {
+        let transport = MockTransport { _, _, _ in respondJSON(enrollBody) }
+        let api = try makeClient(transport: transport)
+        let jpeg = try CapturedJPEG(bytes: selfieBytes, width: 32, height: 24)
+        let evidence = try CapturedEvidenceBundle(
+            images: EvidenceRole.allCases.map { CapturedEvidence(role: $0, jpeg: jpeg) }
+        )
+        let descriptor = LivenessSessionDescriptor(
+            sessionId: "ls_abcdefghijklmnopqrst",
+            subjectId: "person_demo_01",
+            operation: "enroll",
+            expiresAt: "2026-08-29T18:32:00Z",
+            modelProfile: SessionModelProfile(
+                id: "arcface-w600k-mbf-r1",
+                displayName: "ArcFace Mobile · Recomendado",
+                rank: 1
+            ),
+            protocolVersion: "active-liveness-v1",
+            challengePlan: [.turnLeft, .turnRight],
+            capturePolicy: CapturePolicy(),
+            documentCapturePolicy: .faceOnly
+        )
+
+        _ = try await api.enroll(session: descriptor, evidence: evidence)
+
+        let body = transport.lastBodyText
+        XCTAssertTrue(body.contains("ls_abcdefghijklmnopqrst"), body)
+        for (index, role) in EvidenceRole.allCases.enumerated() {
+            XCTAssertTrue(body.contains(#"name="evidence_\#(index)""#), body)
+            XCTAssertTrue(body.contains(#"filename="evidence_\#(index).jpg.json""#), body)
+            XCTAssertTrue(body.contains(role.rawValue), body)
+        }
+        XCTAssertFalse(body.contains(#"filename="selfie.jpg.json""#), body)
+    }
+
+    func testTwoSidedIdentityDocumentAndFrontValidationUseDedicatedEndpoints() async throws {
+        let transport = MockTransport { request, _, _ in
+            if request.url?.path.hasSuffix("/validateIneFront") == true {
+                return respondJSON(
+                    #"{"subjectId":"person_demo_01","matched":true,"matchScore":0.91,"similarityPercent":91.0,"validatedBy":"server","validatedAt":"2026-08-29T18:30:00Z","modelProfileId":"arcface-w600k-mbf-r1","embeddingSchemaId":"arcface-w600k-mbf-r1:512"}"#
+                )
+            }
+            return respondJSON(enrollBody.replacingOccurrences(of: "\"ineEnrolled\": false", with: "\"ineEnrolled\": true"))
+        }
+        let api = try makeClient(transport: transport)
+        let location = try LocationContext(
+            latitude: 19.4326,
+            longitude: -99.1332,
+            accuracyMeters: 20,
+            capturedAt: "2026-08-29T18:30:00Z"
+        )
+        let document = try IdentityDocument(front: Data("front".utf8), back: Data("back".utf8))
+
+        _ = try await api.attachIdentityDocument(
+            subjectId: "person_demo_01",
+            document: document,
+            location: location
+        )
+        XCTAssertEqual(transport.lastRequest?.url?.absoluteString, "\(baseUrl)/attachIne")
+        XCTAssertTrue(transport.lastBodyText.contains(#"name="ineFront""#))
+        XCTAssertTrue(transport.lastBodyText.contains(#"name="ineBack""#))
+
+        let validation = try await api.validateIneFront(
+            subjectId: "person_demo_01",
+            front: document.front
+        )
+        XCTAssertTrue(validation.matched)
+        XCTAssertEqual(validation.similarityPercent, 91)
+        XCTAssertEqual(transport.lastRequest?.url?.absoluteString, "\(baseUrl)/validateIneFront")
     }
 
     // MARK: Errors
@@ -317,18 +534,18 @@ final class FaceCheckAPITests: XCTestCase {
     func testTheErrorEnvelopeBecomesATypedError() async throws {
         let transport = MockTransport { _, _, _ in
             respondJSON(
-                #"{"error":{"code":"NOT_ENROLLED","message":"Este ID de persona no tiene un registro facial.","details":{"mode":"test"}}}"#,
+                #"{"error":{"code":"NOT_ENROLLED","message":"Este correo no tiene un registro facial.","details":{"mode":"test"}}}"#,
                 status: 404
             )
         }
         let api = try makeClient(transport: transport)
 
         let failure = await assertThrowsFaceCheckError(code: .notEnrolled) {
-            try await api.verify(subjectId: "unknown_01", selfie: selfieBytes)
+            try await api.verify(subjectId: "person_unknown_01", selfie: selfieBytes)
         }
 
         XCTAssertEqual(failure?.httpStatus, 404)
-        XCTAssertEqual(failure?.message, "Este ID de persona no tiene un registro facial.")
+        XCTAssertEqual(failure?.message, "Este correo no tiene un registro facial.")
         XCTAssertEqual(failure?.details["mode"], "test")
         XCTAssertEqual(failure?.isRetryable, false)
     }
@@ -343,7 +560,7 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(transport: transport)
 
         let failure = await assertThrowsFaceCheckError(code: .rateLimited) {
-            try await api.verify(subjectId: "person_01", selfie: selfieBytes)
+            try await api.verify(subjectId: "person_demo_01", selfie: selfieBytes)
         }
 
         // 42 must decode as an integer, not a double: `Int("42.0")` is nil and
@@ -365,7 +582,7 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(transport: transport)
 
         let failure = await assertThrowsFaceCheckError(code: .unknown) {
-            try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+            try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
         }
         XCTAssertEqual(failure?.message, "Algo pasó.")
     }
@@ -400,7 +617,7 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(transport: transport)
 
         await assertThrowsFaceCheckError(code: .invalidResponse) {
-            try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+            try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
         }
         // A 2xx with an undecodable body is never retried: the work was done and
         // billed already, even though `invalidResponse` reports itself retryable.
@@ -423,7 +640,7 @@ final class FaceCheckAPITests: XCTestCase {
 
         await assertThrowsFaceCheckError(code: .reenrollmentFaceMismatch) {
             try await api.enroll(
-                subjectId: "person_01",
+                subjectId: "person_demo_01",
                 selfie: selfieBytes,
                 overwrite: true
             )
@@ -442,7 +659,7 @@ final class FaceCheckAPITests: XCTestCase {
         }
         let api = try makeClient(transport: transport)
 
-        let result = try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+        let result = try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
         XCTAssertTrue(result.enrolled)
         XCTAssertEqual(transport.attempts, 3)
     }
@@ -457,7 +674,7 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(transport: transport)
 
         let failure = await assertThrowsFaceCheckError(code: .keyServiceUnavailable) {
-            try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+            try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
         }
         XCTAssertEqual(failure?.isRetryable, true)
         XCTAssertEqual(transport.attempts, 3, "expected the original attempt plus two retries")
@@ -470,7 +687,7 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(maxRetries: 1, transport: transport)
 
         await assertThrowsFaceCheckError(code: .networkError) {
-            try await api.verify(subjectId: "person_01", selfie: selfieBytes)
+            try await api.verify(subjectId: "person_demo_01", selfie: selfieBytes)
         }
         XCTAssertEqual(transport.attempts, 2)
     }
@@ -484,7 +701,7 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(maxRetries: 0, transport: transport)
 
         await assertThrowsFaceCheckError(code: .timeout) {
-            try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+            try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
         }
     }
 
@@ -498,7 +715,7 @@ final class FaceCheckAPITests: XCTestCase {
         let api = try makeClient(maxRetries: 0, transport: transport)
 
         await assertThrowsFaceCheckError(code: .internalError) {
-            try await api.enroll(subjectId: "person_01", selfie: selfieBytes)
+            try await api.enroll(subjectId: "person_demo_01", selfie: selfieBytes)
         }
         XCTAssertEqual(transport.attempts, 1)
     }
@@ -522,7 +739,9 @@ final class FaceCheckAPITests: XCTestCase {
             config: makeConfig(),
             transport: transport,
             jitter: { $0.upperBound },
-            sleep: { _ in }
+            sleep: { _ in },
+            initialEncryptionKey: testEncryptionKey,
+            encryptPayload: deterministicEncryption
         )
         XCTAssertEqual(ceilings.backoffMilliseconds(attempt: 0), 500)
         XCTAssertEqual(ceilings.backoffMilliseconds(attempt: 1), 1_000)

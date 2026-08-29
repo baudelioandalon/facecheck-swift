@@ -25,11 +25,25 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
     case invalidApiKey = "INVALID_API_KEY"
     case appDisabled = "APP_DISABLED"
     case keyServiceUnavailable = "KEY_SERVICE_UNAVAILABLE"
+    case encryptedRequestRequired = "ENCRYPTED_REQUEST_REQUIRED"
+    case encryptionKeyStale = "ENCRYPTION_KEY_STALE"
+    case encryptionKeyUnavailable = "ENCRYPTION_KEY_UNAVAILABLE"
+    case encryptedRequestInvalid = "ENCRYPTED_REQUEST_INVALID"
+    case companyNotAssigned = "COMPANY_NOT_ASSIGNED"
+    case companyNotFound = "COMPANY_NOT_FOUND"
+    case companyAccessDenied = "COMPANY_ACCESS_DENIED"
+    case companyMigrationInProgress = "COMPANY_MIGRATION_IN_PROGRESS"
+    case companyServiceEnded = "COMPANY_SERVICE_ENDED"
+    case companyDeleteNotApproved = "COMPANY_DELETE_NOT_APPROVED"
+    case companyDeleting = "COMPANY_DELETING"
+    case companyDeletionFailed = "COMPANY_DELETION_FAILED"
 
     // MARK: Request shape
 
     case missingSubjectId = "MISSING_SUBJECT_ID"
     case invalidSubjectId = "INVALID_SUBJECT_ID"
+    case missingEmail = "MISSING_EMAIL"
+    case invalidEmail = "INVALID_EMAIL"
     case missingFile = "MISSING_FILE"
     case emptyFile = "EMPTY_FILE"
     case invalidImage = "INVALID_IMAGE"
@@ -39,11 +53,15 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
     case invalidCompareWith = "INVALID_COMPARE_WITH"
     case invalidFlag = "INVALID_FLAG"
     case methodNotAllowed = "METHOD_NOT_ALLOWED"
+    case modelProfileNotAllowed = "MODEL_PROFILE_NOT_ALLOWED"
+    case modelProfileUnavailable = "MODEL_PROFILE_UNAVAILABLE"
+    case modelProfileMismatch = "MODEL_PROFILE_MISMATCH"
 
     // MARK: Face pipeline
 
     case noFace = "NO_FACE"
     case noFaceInIne = "NO_FACE_IN_INE"
+    case ineMismatch = "INE_MISMATCH"
 
     // MARK: Subject lifecycle
 
@@ -58,6 +76,20 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
     case modelVersionMismatch = "MODEL_VERSION_MISMATCH"
     case enrollmentIncomplete = "ENROLLMENT_INCOMPLETE"
     case ineNotEnrolled = "INE_NOT_ENROLLED"
+
+    // MARK: Active Liveness sessions
+
+    case locationRequired = "LOCATION_REQUIRED"
+    case locationStale = "LOCATION_STALE"
+    case missingLivenessSession = "MISSING_LIVENESS_SESSION"
+    case livenessSessionExpired = "LIVENESS_SESSION_EXPIRED"
+    case livenessSessionMismatch = "LIVENESS_SESSION_MISMATCH"
+    case livenessSessionInvalid = "LIVENESS_SESSION_INVALID"
+    case livenessSessionConsumed = "LIVENESS_SESSION_CONSUMED"
+    case livenessFaceChanged = "LIVENESS_FACE_CHANGED"
+    case livenessChallengeFailed = "LIVENESS_CHALLENGE_FAILED"
+    case livenessReplayDetected = "LIVENESS_REPLAY_DETECTED"
+    case livenessProcessing = "LIVENESS_PROCESSING"
 
     // MARK: Limits
 
@@ -80,7 +112,10 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
     case timeout = "TIMEOUT"
     case invalidResponse = "INVALID_RESPONSE"
     case livenessFailed = "LIVENESS_FAILED"
+    case livenessEvidenceInvalid = "LIVENESS_EVIDENCE_INVALID"
     case cameraUnavailable = "CAMERA_UNAVAILABLE"
+    case locationPermissionRequired = "LOCATION_PERMISSION_REQUIRED"
+    case locationUnavailable = "LOCATION_UNAVAILABLE"
     case cancelled = "CANCELLED"
     case unknown = "UNKNOWN"
 
@@ -99,10 +134,34 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
             return "Esta aplicación está suspendida. Contacta al administrador de la cuenta."
         case .keyServiceUnavailable:
             return "El servicio de verificación de llaves no está disponible. Intenta de nuevo."
-        case .missingSubjectId:
-            return "Falta el ID de persona."
-        case .invalidSubjectId:
-            return "El ID de persona debe tener de 8 a 128 caracteres, empezar con una letra y usar solo letras, números, _ o -."
+        case .encryptedRequestRequired:
+            return "La solicitud debe enviarse cifrada. Actualiza la configuración del SDK."
+        case .encryptionKeyStale:
+            return "La clave de cifrado cambió. Sincronizando y reintentando."
+        case .encryptionKeyUnavailable:
+            return "No se pudo sincronizar la clave de cifrado. Intenta de nuevo."
+        case .encryptedRequestInvalid:
+            return "No se pudo proteger la solicitud. Intenta de nuevo."
+        case .companyNotAssigned:
+            return "Esta cuenta todavía no tiene una compañía porque aún no registra su primer pago real."
+        case .companyNotFound:
+            return "La compañía autorizada ya no existe o fue eliminada."
+        case .companyAccessDenied:
+            return "La cuenta autenticada no tiene acceso a esta compañía."
+        case .companyMigrationInProgress:
+            return "La compañía está en migración. Intenta cuando termine la operación administrativa."
+        case .companyServiceEnded:
+            return "El periodo pagado de la compañía terminó. No se pueden iniciar operaciones nuevas."
+        case .companyDeleteNotApproved:
+            return "La eliminación de la compañía todavía no cuenta con aprobación de superadministrador."
+        case .companyDeleting:
+            return "La eliminación irreversible de la compañía está en curso."
+        case .companyDeletionFailed:
+            return "La eliminación de la compañía se detuvo y requiere intervención operativa."
+        case .missingSubjectId, .missingEmail:
+            return "Falta el identificador del sujeto."
+        case .invalidSubjectId, .invalidEmail:
+            return "El identificador del sujeto no tiene un formato válido."
         case .missingFile:
             return "No se envió la imagen requerida. Vuelve a intentarlo."
         case .emptyFile:
@@ -121,19 +180,27 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
             return "Un parámetro de la petición no es válido."
         case .methodNotAllowed:
             return "Método HTTP no permitido."
+        case .modelProfileNotAllowed:
+            return "El modelo solicitado no está permitido para esta aplicación."
+        case .modelProfileUnavailable:
+            return "El modelo solicitado no está disponible en el backend."
+        case .modelProfileMismatch:
+            return "El modelo no coincide con la sesión de liveness."
         case .noFace:
             return "No se detectó ningún rostro. Acércate a la cámara, con buena luz y sin nada "
                 + "que te cubra la cara."
         case .noFaceInIne:
             return "No se detectó el rostro en la identificación. Tómala de frente, sin reflejos y "
                 + "con la credencial completa."
+        case .ineMismatch:
+            return "El rostro de la INE no coincide con el rostro enrolado."
         case .notEnrolled:
-            return "Este ID de persona no tiene un registro facial. Regístralo antes de verificar."
+            return "Este identificador no tiene un registro facial. Regístralo antes de verificar."
         case .subjectAlreadyEnrolled:
-            return "Ese ID de persona ya está enrolado. Para reemplazar la foto de referencia usa "
+            return "Ese identificador ya está enrolado. Para reemplazar la foto de referencia usa "
                 + "overwrite = true con una selfie de la persona ya registrada."
         case .reenrollmentFaceMismatch:
-            return "La selfie no coincide con el registro facial actual de ese ID de persona."
+            return "La selfie no coincide con el registro facial actual de ese identificador."
         case .enrollmentGrantRequired:
             // Adapted from the Kotlin text, which cites `enroll(grant = ...)`.
             // This string is only ever shown when the backend sent no message of
@@ -142,7 +209,7 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
             return "Falta el grant de enrolamiento. Tu backend debe firmarlo y pasarlo a "
                 + "enroll(grant:). Consulta https://facecheck.borealnetwork.org/docs/grants."
         case .enrollmentGrantInvalid:
-            return "El grant de enrolamiento no es válido: revisa la firma, el ID de persona, el "
+            return "El grant de enrolamiento no es válido: revisa la firma, el identificador, el "
                 + "modo (test/live), su vigencia, y que no se haya usado antes."
         case .modelVersionMismatch:
             return "El registro facial se creó con una versión anterior del modelo. Vuelve a "
@@ -151,6 +218,28 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
             return "El registro facial está incompleto. Vuelve a registrar a esta persona."
         case .ineNotEnrolled:
             return "Esta persona no tiene una identificación registrada."
+        case .locationRequired:
+            return "Se requiere ubicación para iniciar la verificación."
+        case .locationStale:
+            return "La ubicación ya no está fresca. Vuelve a intentar."
+        case .missingLivenessSession:
+            return "Falta la sesión de liveness. Vuelve a iniciar la captura."
+        case .livenessSessionExpired:
+            return "La sesión expiró. Vuelve a empezar."
+        case .livenessSessionMismatch:
+            return "La sesión no coincide con esta solicitud."
+        case .livenessSessionInvalid:
+            return "La solicitud de sesión de liveness no es válida."
+        case .livenessSessionConsumed:
+            return "Esta sesión ya fue utilizada. Crea una nueva e intenta de nuevo."
+        case .livenessFaceChanged:
+            return "Detectamos un cambio de rostro durante la sesión. Vuelve a empezar."
+        case .livenessChallengeFailed:
+            return "No se completaron correctamente los movimientos solicitados."
+        case .livenessReplayDetected:
+            return "Estas capturas ya fueron usadas. Inicia una sesión nueva."
+        case .livenessProcessing:
+            return "La sesión aún se está procesando. Intenta de nuevo en unos segundos."
         case .quotaExceeded:
             return "Se agotó la cuota mensual del plan. Actualízalo desde el portal."
         case .rateLimited:
@@ -171,8 +260,14 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
             return "El servidor devolvió una respuesta que el SDK no pudo leer."
         case .livenessFailed:
             return "No se pudo completar la prueba de vida. Intenta de nuevo."
+        case .livenessEvidenceInvalid:
+            return "La evidencia de liveness no es válida. Vuelve a intentarlo."
         case .cameraUnavailable:
             return "No se pudo usar la cámara. Revisa los permisos de la aplicación."
+        case .locationPermissionRequired:
+            return "Se necesita permiso de ubicación para continuar con mayor seguridad."
+        case .locationUnavailable:
+            return "No se pudo obtener tu ubicación actual. Activa la ubicación e intenta de nuevo."
         case .cancelled:
             return "La verificación fue cancelada."
         case .unknown:
@@ -183,13 +278,15 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
     /// Whether retrying the exact same request could plausibly succeed.
     ///
     /// False for anything the caller has to fix first (a bad key, an unenrolled
-    /// subject ID, a face that does not match), true for transport failures and
+    /// email, a face that does not match), true for transport failures and
     /// server faults. ``rateLimited`` is retryable, but only after
     /// ``FaceCheckError/retryAfterSeconds``.
     public var isRetryable: Bool {
         switch self {
-        case .keyServiceUnavailable, .rateLimited, .encodeFailed, .internalError,
-             .networkError, .timeout, .invalidResponse:
+        case .keyServiceUnavailable, .encryptionKeyStale, .encryptionKeyUnavailable,
+             .locationStale, .livenessSessionExpired, .livenessProcessing,
+             .rateLimited, .encodeFailed, .internalError, .networkError, .timeout,
+             .invalidResponse:
             return true
         default:
             return false

@@ -6,7 +6,10 @@ retrato de una INE, y guía la captura con retos de movimiento.
 
 ```swift
 try FaceCheck.initialize(FaceCheckConfig(apiKey: "lk_test_…", baseUrl: "…"))
-let resultado = try await FaceCheck.verify(subjectId: "person_01", camera: camara)
+let resultado = try await FaceCheck.verify(
+    subjectId: "sub_ABCDEFGHIJ_abcdefghijklmnopqrstuv",
+    camera: camara
+)
 print(resultado.verified)
 ```
 
@@ -29,7 +32,7 @@ git, así que se apunta al repositorio directamente.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/baudelioandalon/facecheck-swift.git", from: "1.0.0")
+    .package(url: "https://github.com/baudelioandalon/facecheck-swift.git", from: "1.1.0")
 ]
 ```
 
@@ -38,7 +41,7 @@ Desde Xcode: **File › Add Package Dependencies** y pega esa URL.
 ### CocoaPods
 
 ```ruby
-pod 'FaceCheck', '~> 1.0.0'
+pod 'FaceCheck', '~> 1.1.0'
 ```
 
 ### Requisitos
@@ -82,10 +85,9 @@ producción. Los datos de los dos modos están separados.
 
 ```swift
 let camara = makeCameraController(viewController: self)
-let subjectId = try FaceCheckSubjectId.generate(apiKey: config.apiKey)
 
 let resultado = try await FaceCheck.enroll(
-    subjectId: subjectId,
+    subjectId: "sub_ABCDEFGHIJ_abcdefghijklmnopqrstuv",
     camera: camara,
     grant: grantDeTuBackend   // obligatorio con lk_live_
 )
@@ -93,14 +95,9 @@ let resultado = try await FaceCheck.enroll(
 print(resultado.enrolled)
 ```
 
-El generador produce exactamente `sub_<huella>_<aleatorio>`: 10 caracteres
-Base32 de SHA-256 de la llave y 16 bytes criptográficamente seguros como 22
-caracteres Base64URL sin relleno. Guarda el ID opaco asociado a la cuenta de tu
-producto y reutilízalo al verificar.
-
 `grant` es un token corto que **tu backend** firma. Con llaves `lk_live_` es
 obligatorio: sin él, cualquiera con la llave de la app podría enrolar su cara
-contra el ID de persona de otra persona.
+contra el correo de otra persona.
 
 Para comparar después contra una INE, súbela en el mismo enrolamiento:
 
@@ -111,7 +108,7 @@ try await FaceCheck.enroll(subjectId: subjectId, camera: camara, grant: grant, i
 ### Verificar
 
 ```swift
-let resultado = try await FaceCheck.verify(subjectId: "person_01", camera: camara)
+let resultado = try await FaceCheck.verify(subjectId: subjectId, camera: camara)
 
 if resultado.verified {
     // adelante
@@ -128,6 +125,51 @@ Para comparar contra la INE en lugar del enrolamiento:
 ```swift
 try await FaceCheck.verify(subjectId: subjectId, camera: camara, compareWith: .ine)
 ```
+
+## Identidad visual
+
+La empresa configura su nombre, icono, mensaje y color canónicos en el portal.
+El SDK los consulta con la API key y devuelve un `FaceCheckBranding` de solo
+lectura:
+
+```swift
+let canonical = try await FaceCheck.branding()
+let local = try await FaceCheck.branding(
+    override: FaceCheckBrandingOverride(primaryColor: "#183B66")
+)
+```
+
+El color también puede declararse como `brandingOverride` al construir
+`FaceCheckConfig`. El override de llamada gana al de configuración, pero el
+cambio **no escribe** en la base de datos, no sustituye nombre/icono/mensaje o
+revisión y no modifica la verificación. Usa `refresh: true` para omitir la caché
+en memoria; la caché normal caduca a los cinco minutos.
+
+Contrato, expiración del icono y paleta:
+[Identidad visual por aplicación](https://facecheck.borealnetwork.org/docs/branding).
+
+## Identidad de compañía
+
+`EnrollResult`, `VerifyResult` y los contratos hosted exponen `companyId` como
+campo nullable de solo lectura (`String?`). Puede ser nil antes del primer pago
+real; la app no lo envía ni lo modifica. El SDK no incluye métodos para listar, eliminar o administrar compañías: esas acciones pertenecen al portal, servicios y CLI autenticados.
+
+### Compartir un enrolamiento web
+
+Tu backend autenticado puede crear un enlace hosted de siete días. La app
+decodifica el contrato seguro y lo entrega a `UIApplication.open` o a la hoja
+de compartir:
+
+```swift
+let session = try JSONDecoder().decode(HostedEnrollmentSession.self, from: data)
+if let url = session.shareURL {
+    present(UIActivityViewController(activityItems: [url], applicationActivities: nil), animated: true)
+}
+```
+
+El SDK no genera esta credencial ni recibe una llave de propietario. El enlace
+es bearer y de un solo uso: no debe registrarse, persistirse ni reutilizarse
+después de abrirlo o de `expiresAt`.
 
 ### Pintar la UI
 

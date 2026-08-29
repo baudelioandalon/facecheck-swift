@@ -26,6 +26,7 @@ public enum ChallengePhase: Sendable, Hashable {
 public enum PositioningHint: Sendable, Hashable, CaseIterable {
     case ok
     case noFace
+    case outsideGuide
 
     /// Present for API parity with the Kotlin SDK, but never emitted as a hint:
     /// a second face ends the session outright with ``FailureReason/multipleFaces``.
@@ -44,6 +45,7 @@ public enum PositioningHint: Sendable, Hashable, CaseIterable {
         switch self {
         case .ok: return "Mantente así"
         case .noFace: return "Coloca tu rostro dentro del marco"
+        case .outsideGuide: return "Vuelve a colocar tu rostro dentro del óvalo"
         case .multipleFaces: return "Debe haber solo una persona frente a la cámara"
         case .moveCloser: return "Acércate un poco más a la cámara"
         case .moveAway: return "Aléjate un poco de la cámara"
@@ -189,6 +191,9 @@ public enum LivenessState: Sendable, Equatable {
     /// until the orchestrator calls ``ChallengeMachine/completeCapture()``.
     case capturing
 
+    /// Server-driven Active Liveness is taking one canonical evidence still.
+    case capturingEvidence(EvidenceRole)
+
     /// The session succeeded. The payload holds the frames that were selected.
     case done(LivenessEvidence)
 
@@ -254,6 +259,7 @@ public enum LivenessState: Sendable, Equatable {
         case let .positioning(hint, _): return hint.instructionEs
         case let .challengeActive(active): return active.instructionEs
         case .capturing: return "No te muevas, estamos tomando la foto"
+        case .capturingEvidence: return "No te muevas, estamos tomando la foto"
         case .done: return "Listo"
         case let .failed(reason): return reason.messageEs
         }
@@ -266,6 +272,9 @@ public enum LivenessState: Sendable, Equatable {
         case .positioning: return 0
         case let .challengeActive(active): return active.progress
         case .capturing: return 1
+        case .capturingEvidence(let role):
+            guard let index = EvidenceRole.allCases.firstIndex(of: role) else { return 0 }
+            return min(max(Float(index) / Float(EvidenceRole.allCases.count), 0), 1)
         case .done: return 1
         case .failed: return 0
         }

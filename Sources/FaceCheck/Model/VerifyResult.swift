@@ -63,6 +63,9 @@ public struct VerifyResult: Decodable, Sendable, Equatable {
 
     public let verified: Bool
 
+    /// Backend-derived company identity; nil until the account's first real payment.
+    public let companyId: String?
+
     /// Machine-readable failure reason; nil when ``verified``.
     public let reason: String?
 
@@ -80,6 +83,7 @@ public struct VerifyResult: Decodable, Sendable, Equatable {
     public let checks: VerifyChecks
     public let faceQuality: FaceQuality?
     public let verificationId: String
+    public let location: OperationLocation?
 
     /// Telemetry only, currently always nil. See ``EnrollResult/spoofScore``.
     public let spoofScore: Double?
@@ -92,15 +96,20 @@ public struct VerifyResult: Decodable, Sendable, Equatable {
         checks: VerifyChecks = VerifyChecks(),
         faceQuality: FaceQuality? = nil,
         verificationId: String = "",
-        spoofScore: Double? = nil
+        location: OperationLocation? = nil,
+        spoofScore: Double? = nil,
+        companyId: String? = nil
     ) {
+        precondition(CompanyIdentity.isValid(companyId), "Company identity returned by the server is invalid.")
         self.verified = verified
+        self.companyId = companyId
         self.reason = reason
         self.message = message
         self.compareWithWire = compareWithWire
         self.checks = checks
         self.faceQuality = faceQuality
         self.verificationId = verificationId
+        self.location = location
         self.spoofScore = spoofScore
     }
 
@@ -125,14 +134,15 @@ public struct VerifyResult: Decodable, Sendable, Equatable {
 
     /// The only key whose wire name differs from its Swift name.
     private enum CodingKeys: String, CodingKey {
-        case verified, reason, message
+        case verified, companyId, reason, message
         case compareWithWire = "compareWith"
-        case checks, faceQuality, verificationId, spoofScore
+        case checks, faceQuality, verificationId, location, spoofScore
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         verified = try container.decode(Bool.self, forKey: .verified)
+        companyId = try CompanyIdentity.decode(from: container, forKey: .companyId)
         reason = try container.decodeIfPresent(String.self, forKey: .reason)
         message = try container.decodeIfPresent(String.self, forKey: .message)
         compareWithWire = try container
@@ -142,6 +152,7 @@ public struct VerifyResult: Decodable, Sendable, Equatable {
         faceQuality = try container.decodeIfPresent(FaceQuality.self, forKey: .faceQuality)
         verificationId = try container
             .decodeIfPresent(String.self, forKey: .verificationId) ?? ""
+        location = try container.decodeIfPresent(OperationLocation.self, forKey: .location)
         spoofScore = try container.decodeIfPresent(Double.self, forKey: .spoofScore)
     }
 }

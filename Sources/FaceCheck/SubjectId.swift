@@ -2,68 +2,52 @@ import CryptoKit
 import Foundation
 import Security
 
-/// Validates and generates opaque IDs for biometric records.
-public enum FaceCheckSubjectId {
-
-    private static let validPattern = try! NSRegularExpression(
-        pattern: "^[A-Za-z][A-Za-z0-9_-]{7,127}$"
-    )
-    private static let base32Alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".utf8)
-
-    /// Generates an opaque subject ID scoped by a non-secret fingerprint of the
-    /// API key and 128 bits from the system cryptographic random source.
+/// Opaque biometric subject identifiers compatible with the KMP and Android SDKs.
+public enum SubjectId {
     public static func generate(apiKey: String) throws -> String {
-        let fingerprint = String(base32(Array(SHA256.hash(data: Data(apiKey.utf8)))).prefix(10))
+        let digest = Data(SHA256.hash(data: Data(apiKey.utf8)))
         let randomByteCount = 16
-        var random = [UInt8](repeating: 0, count: randomByteCount)
-        let status = random.withUnsafeMutableBytes {
-            SecRandomCopyBytes(kSecRandomDefault, randomByteCount, $0.baseAddress!)
+        var random = Data(count: randomByteCount)
+        let status = random.withUnsafeMutableBytes { buffer in
+            SecRandomCopyBytes(kSecRandomDefault, randomByteCount, buffer.baseAddress!)
         }
         guard status == errSecSuccess else {
             throw FaceCheckError(
-                code: .unknown,
-                message: "No se pudo generar un ID de persona seguro. Intenta de nuevo."
+                code: .invalidConfig,
+                message: "No se pudo generar un identificador seguro para la persona."
             )
         }
-        let suffix = Data(random)
-            .base64EncodedString()
+        return "sub_\(base32(digest).prefix(10))_\(base64URL(random))"
+    }
+
+    static func isValid(_ subjectId: String) -> Bool {
+        subjectId.range(
+            of: #"^[A-Za-z][A-Za-z0-9_-]{7,127}$"#,
+            options: .regularExpression
+        ) != nil
+    }
+
+    private static func base32(_ data: Data) -> String {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+        var output = ""
+        var buffer = 0
+        var bits = 0
+        for byte in data {
+            buffer = (buffer << 8) | Int(byte)
+            bits += 8
+            while bits >= 5 {
+                output.append(alphabet[(buffer >> (bits - 5)) & 31])
+                bits -= 5
+            }
+        }
+        if bits > 0 { output.append(alphabet[(buffer << (5 - bits)) & 31]) }
+        return output
+    }
+
+    private static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        return "sub_\(fingerprint)_\(suffix)"
-    }
-
-    static func validate(_ subjectId: String) throws {
-        guard !subjectId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw FaceCheckError(code: .missingSubjectId)
-        }
-        let fullRange = NSRange(subjectId.startIndex..., in: subjectId)
-        guard let match = validPattern.firstMatch(in: subjectId, range: fullRange),
-              match.range == fullRange
-        else {
-            throw FaceCheckError(code: .invalidSubjectId)
-        }
-    }
-
-    private static func base32(_ bytes: [UInt8]) -> String {
-        var encoded = ""
-        encoded.reserveCapacity((bytes.count * 8 + 4) / 5)
-        var buffer = 0
-        var availableBits = 0
-
-        for byte in bytes {
-            buffer = (buffer << 8) | Int(byte)
-            availableBits += 8
-            while availableBits >= 5 {
-                availableBits -= 5
-                encoded.unicodeScalars.append(
-                    UnicodeScalar(base32Alphabet[(buffer >> availableBits) & 0x1F])
-                )
-            }
-        }
-        if availableBits > 0 {
-            encoded.unicodeScalars.append(UnicodeScalar(base32Alphabet[(buffer << (5 - availableBits)) & 0x1F]))
-        }
-        return encoded
     }
 }

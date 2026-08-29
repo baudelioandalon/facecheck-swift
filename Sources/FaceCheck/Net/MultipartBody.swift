@@ -46,7 +46,7 @@ struct MultipartFormData: Sendable {
     ///
     /// Werkzeug routes on the presence of a filename: a text field carrying one
     /// lands in `request.files` and vanishes from `request.form`, so the backend
-    /// answers `MISSING_SUBJECT_ID` with the subject ID sitting right there in the body.
+    /// answers `MISSING_EMAIL` with the email sitting right there in the body.
     mutating func appendField(name: String, value: String) {
         parts.append(
             Part(
@@ -69,11 +69,25 @@ struct MultipartFormData: Sendable {
     /// The filename is derived from the field name, so `selfie` becomes
     /// `selfie.jpg` and `ine` becomes `ine.jpg`.
     mutating func appendImage(name: String, bytes: Data) {
+        appendFile(
+            name: name,
+            filename: "\(name).jpg",
+            contentType: "image/jpeg",
+            bytes: bytes
+        )
+    }
+
+    mutating func appendFile(
+        name: String,
+        filename: String,
+        contentType: String,
+        bytes: Data
+    ) {
         parts.append(
             Part(
                 name: name,
-                filename: "\(name).jpg",
-                contentType: "image/jpeg",
+                filename: filename,
+                contentType: contentType,
                 body: bytes
             )
         )

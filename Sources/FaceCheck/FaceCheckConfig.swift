@@ -91,6 +91,9 @@ public struct FaceCheckConfig: Sendable, Equatable, Hashable,
     /// Diagnostics. Off by default; never prints keys or image bytes.
     public let logLevel: FaceCheckLogLevel
 
+    /// Optional color used only by this SDK process; it never writes tenant branding.
+    public let brandingOverride: FaceCheckBrandingOverride?
+
     /// Read off the key prefix, never chosen by the caller.
     ///
     /// The backend decides mode from the key it validates, so a config field
@@ -117,7 +120,7 @@ public struct FaceCheckConfig: Sendable, Equatable, Hashable,
     /// 5. `http://` or `https://` prefix → "baseUrl debe ser una URL http(s) completa."
     /// 6. ``FaceCheckMode/live`` over `http://` → "Una llave 'lk_live_' exige HTTPS."
     ///    Refused outright rather than warned about, because a production key
-    ///    against a cleartext endpoint puts a selfie and a subject ID on the wire in
+    ///    against a cleartext endpoint puts a selfie and an email on the wire in
     ///    the clear and the SDK will not get a second chance to be noticed. A
     ///    test key against `http://127.0.0.1:5001` is accepted; that is what
     ///    plain http is for.
@@ -137,7 +140,8 @@ public struct FaceCheckConfig: Sendable, Equatable, Hashable,
         retryBaseDelayMs: Int = 500,
         livenessTimeoutMs: Int = 90_000,
         liveness: LivenessConfig = .default,
-        logLevel: FaceCheckLogLevel = .none
+        logLevel: FaceCheckLogLevel = .none,
+        brandingOverride: FaceCheckBrandingOverride? = nil
     ) throws {
         // Step 1 before step 3 is the whole point of writing this by hand: Kotlin
         // evaluates the `mode` property initialiser before the `init` block, so a
@@ -173,7 +177,7 @@ public struct FaceCheckConfig: Sendable, Equatable, Hashable,
             throw Self.invalid("baseUrl debe ser una URL http(s) completa.")
         }
         // A production key against a cleartext endpoint would put a selfie and an
-        // subject ID on the wire in the clear. Refused outright rather than warned
+        // email on the wire in the clear. Refused outright rather than warned
         // about, because the SDK will not get a second chance to be noticed.
         if derivedMode == .live && normalized.hasPrefix("http://") {
             throw Self.invalid("Una llave 'lk_live_' exige HTTPS.")
@@ -208,6 +212,7 @@ public struct FaceCheckConfig: Sendable, Equatable, Hashable,
         self.livenessTimeoutMs = livenessTimeoutMs
         self.liveness = liveness
         self.logLevel = logLevel
+        self.brandingOverride = brandingOverride
         self.mode = derivedMode
         self.normalizedBaseUrl = normalized
     }

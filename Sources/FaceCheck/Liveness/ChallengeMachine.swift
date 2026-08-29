@@ -71,6 +71,7 @@ public final class ChallengeMachine: @unchecked Sendable {
     public let state: StateStream<LivenessState>
 
     private let config: LivenessConfig
+    private let evidenceRoles: [EvidenceRole]?
 
     /// Guards every field below. Never held across a ``StateStream/send(_:)``.
     private let lock = NSLock()
@@ -113,6 +114,7 @@ public final class ChallengeMachine: @unchecked Sendable {
 
     private var challengeIndex = 0
     private var phase: ChallengePhase = .awaitingAction
+    private var pendingEvidenceRole: EvidenceRole?
 
     /// Best frame seen during positioning, by `scoreAsPrimary`.
     private var primaryFrame: FaceFrame?
@@ -143,7 +145,15 @@ public final class ChallengeMachine: @unchecked Sendable {
     ///   - config: thresholds and deadlines.
     /// - Throws: ``FaceCheckError`` with ``FaceCheckErrorCode/invalidConfig``
     ///   when `challenges` is empty.
-    public init(challenges: [Challenge], config: LivenessConfig = .default) throws {
+    public convenience init(challenges: [Challenge], config: LivenessConfig = .default) throws {
+        try self.init(challenges: challenges, config: config, evidenceRoles: nil)
+    }
+
+    private init(
+        challenges: [Challenge],
+        config: LivenessConfig,
+        evidenceRoles: [EvidenceRole]?
+    ) throws {
         guard !challenges.isEmpty else {
             throw FaceCheckError(
                 code: .invalidConfig,
@@ -152,7 +162,26 @@ public final class ChallengeMachine: @unchecked Sendable {
         }
         self.challenges = challenges
         self.config = config
+        self.evidenceRoles = evidenceRoles
         self.state = StateStream(.idle)
+    }
+
+    /// Build Active Liveness v1 from the two challenges selected by the server.
+    public static func serverDriven(
+        _ serverChallenges: [ServerChallenge],
+        config: LivenessConfig = .default
+    ) throws -> ChallengeMachine {
+        guard serverChallenges.count == 2, Set(serverChallenges).count == 2 else {
+            throw FaceCheckError(
+                code: .invalidResponse,
+                message: "Active Liveness v1 requiere un giro a cada lado."
+            )
+        }
+        return try ChallengeMachine(
+            challenges: serverChallenges.map(\.challenge),
+            config: config,
+            evidenceRoles: EvidenceRole.allCases
+        )
     }
 
     /// Feed one analysed frame.
@@ -259,6 +288,47 @@ public final class ChallengeMachine: @unchecked Sendable {
         }
     }
 
+    /// Acknowledge one server-requested JPEG and advance to the next action.
+    public func completeEvidenceCapture(_ role: EvidenceRole) throws {
+        try publishingThrowing {
+            guard case .capturingEvidence(let expectedStateRole) = currentState,
+                  expectedStateRole == role,
+                  pendingEvidenceRole == role else {
+                if case .failed(let reason) = currentState {
+                    throw FaceCheckError(code: reason.errorCode, message: reason.messageEs)
+                }
+                throw FaceCheckError(
+                    code: .livenessEvidenceInvalid,
+                    message: "La captura no corresponde al paso solicitado por el servidor."
+                )
+            }
+            pendingEvidenceRole = nil
+            switch role {
+            case .frontInitial:
+                startChallenge(0, nowMs: stepStartedMs)
+            case .turnFirst, .turnSecond:
+                phase = .returningToCenter
+                currentState = .challengeActive(
+                    LivenessState.ChallengeActive(
+                        challenge: challenges[challengeIndex],
+                        index: challengeIndex,
+                        total: challenges.count,
+                        phase: phase
+                    )
+                )
+            case .centerBetween:
+                startChallenge(1, nowMs: stepStartedMs)
+            case .frontFinal:
+                guard let primaryFrame else {
+                    preconditionFailure("reached final capture without a primary frame")
+                }
+                currentState = .done(
+                    LivenessEvidence(primary: primaryFrame, challenges: completed)
+                )
+            }
+        }
+    }
+
     /// End the session as ``FailureReason/cancelled``. Idempotent, and a no-op
     /// once the state is terminal.
     public func cancel() {
@@ -280,6 +350,7 @@ public final class ChallengeMachine: @unchecked Sendable {
             trackingBound = false
             challengeIndex = 0
             phase = .awaitingAction
+            pendingEvidenceRole = nil
             primaryFrame = nil
             primaryScore = -.infinity
             extremeFrame = nil
@@ -342,6 +413,12 @@ public final class ChallengeMachine: @unchecked Sendable {
     }
 
     private func handlePositioning(_ frame: FaceFrame) {
+        if let guideProblem = guideProblem(frame) {
+            holdStartedMs = nil
+            currentState = .positioning(hint: guideProblem, holdProgress: 0)
+            return
+        }
+
         // Scored before the pose gate: the sharpest, most frontal frame is worth
         // keeping even if the user has not yet held it long enough to advance.
         offerAsPrimary(frame)
@@ -362,7 +439,11 @@ public final class ChallengeMachine: @unchecked Sendable {
 
         let held = frame.timestampMs - start
         if held >= config.positioningHoldMs {
-            startChallenge(0, nowMs: frame.timestampMs)
+            if isServerDriven {
+                requestEvidence(.frontInitial, nowMs: frame.timestampMs)
+            } else {
+                startChallenge(0, nowMs: frame.timestampMs)
+            }
         } else {
             let ratio = config.positioningHoldMs == 0
                 ? 1
@@ -388,6 +469,10 @@ public final class ChallengeMachine: @unchecked Sendable {
         return nil
     }
 
+    private func guideProblem(_ frame: FaceFrame) -> PositioningHint? {
+        frame.insideGuide ? nil : .outsideGuide
+    }
+
     private func startChallenge(_ index: Int, nowMs: Int64) {
         challengeIndex = index
         phase = .awaitingAction
@@ -406,6 +491,14 @@ public final class ChallengeMachine: @unchecked Sendable {
     }
 
     private func handleChallenge(_ frame: FaceFrame, current: LivenessState.ChallengeActive) {
+        if let guideProblem = guideProblem(frame) {
+            holdStartedMs = nil
+            var next = current
+            next.hint = guideProblem
+            currentState = .challengeActive(next)
+            return
+        }
+
         // A face that drifted out of range still counts as present — the swap
         // and face-lost checks already passed — but it cannot advance the
         // challenge, because a pose measured on a face too small to resolve is
@@ -467,11 +560,24 @@ public final class ChallengeMachine: @unchecked Sendable {
         switch phase {
         case .awaitingAction:
             if reached {
-                phase = .returningToCenter
-                var next = current
-                next.phase = phase
-                next.hint = nil
-                currentState = .challengeActive(next)
+                if isServerDriven {
+                    guard let extremeFrame else {
+                        preconditionFailure("turn reached without a selected frame")
+                    }
+                    completed.append(
+                        ChallengeCapture(challenge: challenges[challengeIndex], frame: extremeFrame)
+                    )
+                    requestEvidence(
+                        challengeIndex == 0 ? .turnFirst : .turnSecond,
+                        nowMs: frame.timestampMs
+                    )
+                } else {
+                    phase = .returningToCenter
+                    var next = current
+                    next.phase = phase
+                    next.hint = nil
+                    currentState = .challengeActive(next)
+                }
             } else if current.hint != nil {
                 var next = current
                 next.hint = nil
@@ -482,7 +588,14 @@ public final class ChallengeMachine: @unchecked Sendable {
             // Only yaw is inspected on the way back: a chin that drifted while
             // the head swung is not something to fail a cooperative user for.
             if abs(frame.yaw) < config.centerToleranceDeg {
-                finishChallenge(nowMs: frame.timestampMs)
+                if isServerDriven {
+                    requestEvidence(
+                        challengeIndex == 0 ? .centerBetween : .frontFinal,
+                        nowMs: frame.timestampMs
+                    )
+                } else {
+                    finishChallenge(nowMs: frame.timestampMs)
+                }
             } else if current.hint != nil {
                 var next = current
                 next.hint = nil
@@ -603,7 +716,7 @@ public final class ChallengeMachine: @unchecked Sendable {
         switch currentState {
         case .positioning: limit = config.positioningTimeoutMs
         case .challengeActive: limit = config.challengeTimeoutMs
-        case .capturing: limit = config.captureTimeoutMs
+        case .capturing, .capturingEvidence: limit = config.captureTimeoutMs
         default: limit = nil
         }
         // Strictly greater: a step that lands exactly on its deadline still counts.
@@ -616,7 +729,7 @@ public final class ChallengeMachine: @unchecked Sendable {
         // positioning, "no face" is the normal starting condition.
         let watchesForLoss: Bool
         switch currentState {
-        case .challengeActive, .capturing: watchesForLoss = true
+        case .challengeActive, .capturing, .capturingEvidence: watchesForLoss = true
         default: watchesForLoss = false
         }
         if watchesForLoss, nowMs - lastFaceSeenMs > config.faceLostGraceMs {
@@ -657,6 +770,16 @@ public final class ChallengeMachine: @unchecked Sendable {
         currentState = .failed(reason)
     }
 
+    private var isServerDriven: Bool { evidenceRoles != nil }
+
+    private func requestEvidence(_ role: EvidenceRole, nowMs: Int64) {
+        precondition(evidenceRoles?.contains(role) != false)
+        stepStartedMs = nowMs
+        holdStartedMs = nil
+        pendingEvidenceRole = role
+        currentState = .capturingEvidence(role)
+    }
+
     /// Deviation beyond which extra degrees no longer tell us anything useful.
     static let maxUsefulDeviationDeg: Float = 90
 
@@ -677,6 +800,25 @@ struct LivenessCapture: Sendable, Equatable {
     let still: Data
 
     let evidence: LivenessEvidence
+
+    let evidenceBundle: CapturedEvidenceBundle
+
+    init(
+        still: Data,
+        evidence: LivenessEvidence,
+        evidenceBundle: CapturedEvidenceBundle? = nil
+    ) throws {
+        self.still = still
+        self.evidence = evidence
+        if let evidenceBundle {
+            self.evidenceBundle = evidenceBundle
+        } else {
+            let legacy = try CapturedJPEG(bytes: still, width: 1, height: 1)
+            self.evidenceBundle = try CapturedEvidenceBundle(
+                images: EvidenceRole.allCases.map { CapturedEvidence(role: $0, jpeg: legacy) }
+            )
+        }
+    }
 }
 
 /// Injectable delay, so tests do not actually wait.
@@ -749,8 +891,7 @@ private enum TimeoutRace<T: Sendable>: Sendable {
 private enum SessionStep: Sendable {
     /// The frame stream ended by itself. Not a verdict — the gate still rules.
     case pumpEnded
-    /// The machine reached a state the runner gates on.
-    case gate(LivenessState)
+    case completed(LivenessCapture)
 }
 
 /// Runs one liveness session end to end: pump frames into `machine`, take the
@@ -801,61 +942,71 @@ func runLivenessSession(
                     return .pumpEnded
                 }
                 group.addTask {
-                    // The stream replays its current value, so a session that
-                    // already failed before this subscribes is still observed.
-                    .gate(
-                        await machine.state.first { state in
+                    var capturedImages: [CapturedEvidence] = []
+                    var finalStill: Data?
+                    while true {
+                        let gate = await machine.state.first { state in
                             switch state {
-                            case .capturing, .failed: return true
+                            case .capturing, .capturingEvidence, .done, .failed: return true
                             default: return false
                             }
                         }
-                    )
-                }
-
-                var gate: LivenessState?
-                while gate == nil, let step = try await group.next() {
-                    switch step {
-                    case .pumpEnded:
-                        continue
-                    case .gate(let state):
-                        // `first(where:)` also returns when the wait is
-                        // cancelled, so confirm this is a real transition and
-                        // not the global timeout tearing the group down.
                         try Task.checkCancellation()
-                        gate = state
+                        switch gate {
+                        case .failed(let reason):
+                            FaceCheckLogger.info("liveness failed: \(reason.logName)")
+                            throw FaceCheckError(code: reason.errorCode, message: reason.messageEs)
+
+                        case .capturing:
+                            let still = try await camera.captureStill()
+                            finalStill = still
+                            try machine.completeCapture()
+
+                        case .capturingEvidence(let role):
+                            let still = try await camera.captureStill()
+                            finalStill = still
+                            capturedImages.append(
+                                CapturedEvidence(role: role, jpeg: try CapturedJPEG(jpegData: still))
+                            )
+                            try machine.completeEvidenceCapture(role)
+
+                        case .done(let evidence):
+                            guard let finalStill else {
+                                throw FaceCheckError(code: .livenessEvidenceInvalid)
+                            }
+                            let bundle = capturedImages.isEmpty
+                                ? nil
+                                : try CapturedEvidenceBundle(images: capturedImages)
+                            FaceCheckLogger.info(
+                                "liveness passed in \(evidence.durationMs) ms with "
+                                    + "\(evidence.challenges.count) challenges; evidence images="
+                                    + "\(capturedImages.count)"
+                            )
+                            return .completed(
+                                try LivenessCapture(
+                                    still: finalStill,
+                                    evidence: evidence,
+                                    evidenceBundle: bundle
+                                )
+                            )
+
+                        default:
+                            continue
+                        }
                     }
                 }
 
-                guard let gate else {
-                    // Both children finished without a verdict, which only the
-                    // cancellation path can produce.
-                    try Task.checkCancellation()
-                    throw FaceCheckError(code: .livenessFailed)
+                while let step = try await group.next() {
+                    switch step {
+                    case .pumpEnded:
+                        continue
+                    case .completed(let capture):
+                        group.cancelAll()
+                        return capture
+                    }
                 }
-
-                if case .failed(let reason) = gate {
-                    FaceCheckLogger.info("liveness failed: \(reason.logName)")
-                    throw FaceCheckError(code: reason.errorCode, message: reason.messageEs)
-                }
-
-                let still = try await camera.captureStill()
-                try machine.completeCapture()
-                guard case .done(let evidence) = machine.state.value else {
-                    preconditionFailure("completeCapture() did not produce a done state")
-                }
-
-                FaceCheckLogger.info(
-                    "liveness passed in \(evidence.durationMs) ms with "
-                        + "\(evidence.challenges.count) challenges; still is "
-                        + FaceCheckLogger.describeBytes(still.count)
-                )
-                // Leaving the group here is what cancels the pump — after the
-                // capture, never before. While `captureStill()` is in flight the
-                // machine still needs frames to refresh `lastFaceSeenMs`, or it
-                // fails with `faceLost` 1500 ms in, and the capture deadline is
-                // still running too.
-                return LivenessCapture(still: still, evidence: evidence)
+                try Task.checkCancellation()
+                throw FaceCheckError(code: .livenessFailed)
             }
         }
     } catch let expired as TimeoutError {

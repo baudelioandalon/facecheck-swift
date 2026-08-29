@@ -2,7 +2,7 @@ import Foundation
 
 /// The `/enroll` response body: the subject's reference face is now stored.
 ///
-/// Enrollment is the primitive that binds a face to a subject ID, so it is
+/// Enrollment is the primitive that binds a face to an email address, so it is
 /// also the primitive an attacker would use to impersonate one. Replacing an
 /// existing enrollment therefore needs both an explicit `overwrite` flag and a
 /// selfie that already matches the stored template — possession of the API key
@@ -12,6 +12,9 @@ public struct EnrollResult: Decodable, Sendable, Equatable {
 
     public let enrolled: Bool
     public let subjectId: String
+
+    /// Backend-derived company identity; nil until the account's first real payment.
+    public let companyId: String?
 
     /// `"test"` or `"live"`, decided by the API key's prefix, not by the caller.
     public let mode: String
@@ -23,6 +26,7 @@ public struct EnrollResult: Decodable, Sendable, Equatable {
     public let ineEnrolled: Bool
     public let ineQuality: FaceQuality?
     public let modelVersion: String?
+    public let location: OperationLocation?
 
     /// Telemetry only, and currently always nil.
     ///
@@ -41,22 +45,27 @@ public struct EnrollResult: Decodable, Sendable, Equatable {
         ineEnrolled: Bool = false,
         ineQuality: FaceQuality? = nil,
         modelVersion: String? = nil,
-        spoofScore: Double? = nil
+        location: OperationLocation? = nil,
+        spoofScore: Double? = nil,
+        companyId: String? = nil
     ) {
+        precondition(CompanyIdentity.isValid(companyId), "Company identity returned by the server is invalid.")
         self.enrolled = enrolled
         self.subjectId = subjectId
+        self.companyId = companyId
         self.mode = mode
         self.overwritten = overwritten
         self.faceQuality = faceQuality
         self.ineEnrolled = ineEnrolled
         self.ineQuality = ineQuality
         self.modelVersion = modelVersion
+        self.location = location
         self.spoofScore = spoofScore
     }
 
     private enum CodingKeys: String, CodingKey {
-        case enrolled, subjectId, mode, overwritten
-        case faceQuality, ineEnrolled, ineQuality, modelVersion, spoofScore
+        case enrolled, subjectId, companyId, mode, overwritten
+        case faceQuality, ineEnrolled, ineQuality, modelVersion, location, spoofScore
     }
 
     public init(from decoder: any Decoder) throws {
@@ -67,12 +76,14 @@ public struct EnrollResult: Decodable, Sendable, Equatable {
         // hand the caller an empty EnrollResult that reads as a success.
         enrolled = try container.decode(Bool.self, forKey: .enrolled)
         subjectId = try container.decode(String.self, forKey: .subjectId)
+        companyId = try CompanyIdentity.decode(from: container, forKey: .companyId)
         mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? ""
         overwritten = try container.decodeIfPresent(Bool.self, forKey: .overwritten) ?? false
         faceQuality = try container.decodeIfPresent(FaceQuality.self, forKey: .faceQuality)
         ineEnrolled = try container.decodeIfPresent(Bool.self, forKey: .ineEnrolled) ?? false
         ineQuality = try container.decodeIfPresent(FaceQuality.self, forKey: .ineQuality)
         modelVersion = try container.decodeIfPresent(String.self, forKey: .modelVersion)
+        location = try container.decodeIfPresent(OperationLocation.self, forKey: .location)
         spoofScore = try container.decodeIfPresent(Double.self, forKey: .spoofScore)
     }
 }

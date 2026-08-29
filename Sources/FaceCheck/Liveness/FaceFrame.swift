@@ -1,5 +1,23 @@
 import Foundation
 
+/// Face rectangle in upright normalized image coordinates (origin at top-left).
+public struct NormalizedFaceBounds: Sendable, Equatable {
+    public let left: Float
+    public let top: Float
+    public let right: Float
+    public let bottom: Float
+
+    public init(left: Float, top: Float, right: Float, bottom: Float) {
+        precondition((0...1).contains(left) && (0...1).contains(top))
+        precondition((0...1).contains(right) && (0...1).contains(bottom))
+        precondition(left < right && top < bottom)
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+    }
+}
+
 /// Cheap image-quality signals for one frame.
 ///
 /// The units match what the backend reports in ``FaceQuality`` so a platform can
@@ -104,6 +122,12 @@ public struct FaceFrame: Sendable, Equatable {
     /// are meaningless when it is 0.
     public var faceCount: Int
 
+    /// Detector bounds, when the platform can report them.
+    public var bounds: NormalizedFaceBounds?
+
+    /// Whether the detected face is fully contained by the active visual guide.
+    public var insideGuide: Bool
+
     public init(
         yaw: Float,
         pitch: Float,
@@ -114,7 +138,9 @@ public struct FaceFrame: Sendable, Equatable {
         trackingId: Int?,
         timestampMs: Int64,
         quality: FrameQuality = FrameQuality(),
-        faceCount: Int = 1
+        faceCount: Int = 1,
+        bounds: NormalizedFaceBounds? = nil,
+        insideGuide: Bool = true
     ) {
         self.yaw = yaw
         self.pitch = pitch
@@ -126,6 +152,8 @@ public struct FaceFrame: Sendable, Equatable {
         self.timestampMs = timestampMs
         self.quality = quality
         self.faceCount = faceCount
+        self.bounds = bounds
+        self.insideGuide = insideGuide
     }
 
     /// True when exactly one face is present, i.e. the frame is scorable at all.
