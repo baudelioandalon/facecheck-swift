@@ -1,6 +1,6 @@
 # FaceCheck para iOS
 
-SDK nativo de Swift para [FaceCheck](https://facecheck.borealnetwork.org):
+SDK nativo de Swift para [FaceCheck](https://facecheck.com.mx):
 enrola un rostro de referencia, verifica una selfie contra él o contra el
 retrato de una INE, y guía la captura con retos de movimiento.
 
@@ -58,6 +58,8 @@ empezar una sesión:
 ```xml
 <key>NSCameraUsageDescription</key>
 <string>Se usa la cámara para verificar tu identidad.</string>
+<key>NSLocationWhenInUseUsageDescription</key>
+<string>Se usa la ubicación para registrar dónde se validó tu identidad.</string>
 ```
 
 ## Uso
@@ -99,11 +101,43 @@ print(resultado.enrolled)
 obligatorio: sin él, cualquiera con la llave de la app podría enrolar su cara
 contra el correo de otra persona.
 
-Para comparar después contra una INE, súbela en el mismo enrolamiento:
+El parámetro legado `ine` conserva compatibilidad con integraciones que solo
+enviaban el frente. Para modelos E-J, reverso, OCR y recorte de firma, adjunta
+el documento completo después del enrolamiento:
 
 ```swift
-try await FaceCheck.enroll(subjectId: subjectId, camera: camara, grant: grant, ine: jpegDeLaINE)
+let preview = try await FaceCheck.validateIneFront(
+    subjectId: subjectId,
+    front: ineFrontData
+)
+guard preview.matched else { return }
+
+let document = try IdentityDocument(front: ineFrontData, back: ineBackData)
+let result = try await FaceCheck.attachIdentityDocument(
+    subjectId: subjectId,
+    document: document,
+    location: freshExactLocation,
+    grant: grantDeTuBackend
+)
+
+if let validated = result.identityDocument {
+    let model = validated.model                // E, F, G, H, I, J o unknown
+    let curp = validated.ocr.curp?.value
+    let cic = validated.ocr.cic?.value         // String: conserva ceros
+    let claveElector = validated.ocr.claveElector?.value
+    // Muéstralos solo en una vista autenticada; nunca en logs ni analítica.
+}
 ```
+
+El servidor vuelve a validar el frente al recibir ambos lados; el preview no
+sustituye la decisión final. La cámara hosted y la carga manual usan el mismo
+pipeline. RapidOCR/PP-OCR ONNX corre dentro de FaceCheck, no en el dispositivo
+ni en un proveedor OCR externo. Los campos inciertos son `nil`.
+
+`signatureAvailable == true` solo indica que existe un recorte privado como
+evidencia para una comparación futura. No autentica la firma ni expone sus
+bytes, rutas o URLs. Los campos nuevos de `EnrollResult` son opcionales para
+mantener compatibilidad con respuestas anteriores.
 
 ### Verificar
 
@@ -146,7 +180,7 @@ revisión y no modifica la verificación. Usa `refresh: true` para omitir la cac
 en memoria; la caché normal caduca a los cinco minutos.
 
 Contrato, expiración del icono y paleta:
-[Identidad visual por aplicación](https://facecheck.borealnetwork.org/docs/branding).
+[Identidad visual por aplicación](https://facecheck.com.mx/docs/branding).
 
 ## Identidad de compañía
 
@@ -217,18 +251,18 @@ dónde ponerlo:
 - **No hay detección de deepfakes** ni certificación ISO/IEC 30107-3.
 
 Los números medidos —EER de 1.83 % sobre 1,200 pares de LFW, umbrales de 0.60 y
-0.64— están en [Umbrales y precisión](https://facecheck.borealnetwork.org/docs/umbrales).
+0.64— están en [Umbrales y precisión](https://facecheck.com.mx/docs/umbrales).
 
 ## Documentación
 
-- [Inicio rápido](https://facecheck.borealnetwork.org/docs)
-- [Referencia del SDK](https://facecheck.borealnetwork.org/docs/sdk/referencia)
-- [Retos de vida](https://facecheck.borealnetwork.org/docs/sdk/retos)
-- [Grants de enrolamiento](https://facecheck.borealnetwork.org/docs/grants)
-- [Errores comunes](https://facecheck.borealnetwork.org/docs/errores)
+- [Inicio rápido](https://facecheck.com.mx/docs)
+- [Referencia del SDK](https://facecheck.com.mx/docs/sdk/referencia)
+- [Retos de vida](https://facecheck.com.mx/docs/sdk/retos)
+- [Grants de enrolamiento](https://facecheck.com.mx/docs/grants)
+- [Errores comunes](https://facecheck.com.mx/docs/errores)
 
 Para integrar desde la terminal —o para que lo haga un asistente de IA sin
-navegador— existe el [CLI](https://facecheck.borealnetwork.org/docs/cli).
+navegador— existe el [CLI](https://facecheck.com.mx/docs/cli).
 
 ## Otras plataformas
 

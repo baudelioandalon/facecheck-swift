@@ -99,6 +99,7 @@ public struct FaceCheckConfig: Sendable, Equatable, Hashable,
     /// The backend decides mode from the key it validates, so a config field
     /// saying otherwise would only ever be a lie the SDK told itself.
     public let mode: FaceCheckMode
+    public let isBranchToken: Bool
 
     /// ``baseUrl`` trimmed of whitespace and then of **all** trailing slashes,
     /// in that order, so path joins never double up.
@@ -149,9 +150,10 @@ public struct FaceCheckConfig: Sendable, Equatable, Hashable,
         // too short. Reordering these two checks silently changes which message a
         // developer sees, and two tests tell them apart.
         let derivedMode: FaceCheckMode
-        if apiKey.hasPrefix(Self.testPrefix) {
+        let branchToken = apiKey.hasPrefix(Self.branchTestPrefix) || apiKey.hasPrefix(Self.branchLivePrefix)
+        if apiKey.hasPrefix(Self.testPrefix) || apiKey.hasPrefix(Self.branchTestPrefix) {
             derivedMode = .test
-        } else if apiKey.hasPrefix(Self.livePrefix) {
+        } else if apiKey.hasPrefix(Self.livePrefix) || apiKey.hasPrefix(Self.branchLivePrefix) {
             derivedMode = .live
         } else {
             throw Self.invalid(
@@ -214,6 +216,7 @@ public struct FaceCheckConfig: Sendable, Equatable, Hashable,
         self.logLevel = logLevel
         self.brandingOverride = brandingOverride
         self.mode = derivedMode
+        self.isBranchToken = branchToken
         self.normalizedBaseUrl = normalized
     }
 
@@ -279,6 +282,8 @@ public struct FaceCheckConfig: Sendable, Equatable, Hashable,
 
     public static let testPrefix = "lk_test_"
     public static let livePrefix = "lk_live_"
+    public static let branchTestPrefix = "fc_branch_test_"
+    public static let branchLivePrefix = "fc_branch_live_"
 
     /// Prefix plus enough random characters to not be a placeholder.
     static let minKeyLength = 16

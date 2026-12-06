@@ -228,6 +228,17 @@ public enum FaceCheck {
         try await requireState().api.validateIneFront(subjectId: subjectId, front: front)
     }
 
+    public static func branchBootstrap() async throws -> BranchBootstrap {
+        try await requireState().api.branchBootstrap()
+    }
+
+    public static func checkIn(
+        image: Data,
+        location: LocationContext? = nil
+    ) async throws -> BranchCheckInResult {
+        try await requireState().api.checkIn(image: image, location: location)
+    }
+
     /// Register `subjectId`'s reference face: run a liveness session, then upload.
     ///
     /// - Parameters:
@@ -243,7 +254,7 @@ public enum FaceCheck {
     ///     address. **The SDK never signs anything** — it receives an
     ///     already-signed grant and forwards it, and the signing secret must
     ///     never reach the device. See
-    ///     <https://facecheck.borealnetwork.org/docs/grants>.
+    ///     <https://facecheck.com.mx/docs/grants>.
     ///   - overwrite: replace an existing enrollment for this address. Without
     ///     it an already-enrolled address fails with
     ///     ``FaceCheckErrorCode/subjectAlreadyEnrolled`` rather than being

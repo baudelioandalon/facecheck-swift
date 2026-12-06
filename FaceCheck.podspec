@@ -15,9 +15,9 @@ Pod::Spec.new do |s|
     modelos, umbrales ni logica de comparacion, y nunca firma credenciales.
   DESC
 
-  s.homepage = 'https://facecheck.borealnetwork.org'
+  s.homepage = 'https://facecheck.com.mx'
   s.license  = { :type => 'Apache-2.0', :file => 'LICENSE' }
-  s.author   = { 'Boreal Network' => 'soporte@borealnetwork.org' }
+  s.author   = { 'Boreal Network' => 'hola@facecheck.com.mx' }
 
   s.source = {
     :git => 'https://github.com/baudelioandalon/facecheck-swift.git',

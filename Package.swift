@@ -44,6 +44,10 @@ let package = Package(
         .library(
             name: "FaceCheck",
             targets: ["FaceCheck"]
+        ),
+        .library(
+            name: "FaceCheckSeal",
+            targets: ["FaceCheckSeal"]
         )
     ],
     // No third-party dependencies, deliberately. A biometric SDK that drags in a
@@ -59,9 +63,18 @@ let package = Package(
             name: "FaceCheck",
             swiftSettings: swift6
         ),
+        .target(
+            name: "FaceCheckSeal",
+            swiftSettings: swift6
+        ),
         .testTarget(
             name: "FaceCheckTests",
             dependencies: ["FaceCheck"],
+            swiftSettings: swift6
+        ),
+        .testTarget(
+            name: "FaceCheckSealTests",
+            dependencies: ["FaceCheckSeal"],
             swiftSettings: swift6
         )
     ]

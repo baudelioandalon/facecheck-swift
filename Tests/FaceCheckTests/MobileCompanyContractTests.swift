@@ -23,7 +23,7 @@ final class MobileCompanyContractTests: XCTestCase {
     }
 
     func testHostedEnrollmentCarriesTheSameOptionalServerOwnedCompany() throws {
-        let data = Data(#"{"version":"1.0","sessionId":"ws_12345678901234567890","operation":"enroll","subjectId":"shared_person_01","companyId":"cmp_AAAAAAAAAAAAAAAAAAAAAA","mode":"test","hostedUrl":"https://capture.borealnetwork.org/session/ws_12345678901234567890#token=fcw_launch.ws_12345678901234567890.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","expiresAt":"2026-08-31T19:00:00.000Z"}"#.utf8)
+        let data = Data(#"{"version":"1.0","sessionId":"ws_12345678901234567890","operation":"enroll","subjectId":"shared_person_01","companyId":"cmp_AAAAAAAAAAAAAAAAAAAAAA","mode":"test","hostedUrl":"https://capture.facecheck.com.mx/session/ws_12345678901234567890#token=fcw_launch.ws_12345678901234567890.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","expiresAt":"2026-08-31T19:00:00.000Z"}"#.utf8)
         let session = try JSONDecoder().decode(HostedEnrollmentSession.self, from: data)
         XCTAssertEqual(session.companyId, "cmp_AAAAAAAAAAAAAAAAAAAAAA")
     }

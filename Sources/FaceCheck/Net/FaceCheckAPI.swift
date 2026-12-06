@@ -544,6 +544,21 @@ final class FaceCheckAPIClient: Sendable {
         }
     }
 
+    func branchBootstrap() async throws -> BranchBootstrap {
+        try await get(Self.branchBootstrapPath)
+    }
+
+    func checkIn(image: Data, location: LocationContext? = nil) async throws -> BranchCheckInResult {
+        guard !image.isEmpty else { throw FaceCheckError(code: .emptyFile) }
+        let locationJSON = try location.map { try Self.encodeJSONString($0) }
+        return try await post(Self.checkinPath) { form in
+            if let locationJSON {
+                form.appendField(name: "locationContext", value: locationJSON)
+            }
+            form.appendImage(name: "image", bytes: image, filename: "checkin.jpg")
+        }
+    }
+
     @available(*, deprecated, message: "Use verify(subjectId:...). The backend no longer accepts email identity.")
     func verify(
         email: String,
@@ -593,7 +608,7 @@ final class FaceCheckAPIClient: Sendable {
 
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            request.setValue(config.apiKey, forHTTPHeaderField: Self.apiKeyHeader)
+            request.setValue(config.apiKey, forHTTPHeaderField: authHeaderName)
             request.setValue(form.contentType, forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
 
@@ -659,7 +674,7 @@ final class FaceCheckAPIClient: Sendable {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.setValue(config.apiKey, forHTTPHeaderField: Self.apiKeyHeader)
+        request.setValue(config.apiKey, forHTTPHeaderField: authHeaderName)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
             let (data, response) = try await transport.send(request, body: Data())
@@ -691,7 +706,7 @@ final class FaceCheckAPIClient: Sendable {
         let body = try Self.encodeJSON(wrapper)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue(config.apiKey, forHTTPHeaderField: Self.apiKeyHeader)
+        request.setValue(config.apiKey, forHTTPHeaderField: authHeaderName)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
@@ -928,9 +943,16 @@ final class FaceCheckAPIClient: Sendable {
         try await Task.sleep(nanoseconds: UInt64(max(0, milliseconds)) * 1_000_000)
     }
 
+    private var authHeaderName: String {
+        config.isBranchToken ? Self.branchTokenHeader : Self.apiKeyHeader
+    }
+
     static let apiKeyHeader = "X-Api-Key"
+    static let branchTokenHeader = "X-FaceCheck-Branch-Token"
     static let enrollPath = "enroll"
     static let verifyPath = "verify"
+    static let checkinPath = "checkin"
+    static let branchBootstrapPath = "branchBootstrap"
     static let attachInePath = "attachIne"
     static let validateIneFrontPath = "validateIneFront"
     static let encryptionKeyPath = "encryptionKey"

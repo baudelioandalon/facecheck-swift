@@ -500,7 +500,25 @@ final class FaceCheckAPITests: XCTestCase {
                     #"{"subjectId":"person_demo_01","matched":true,"matchScore":0.91,"similarityPercent":91.0,"validatedBy":"server","validatedAt":"2026-08-29T18:30:00Z","modelProfileId":"arcface-w600k-mbf-r1","embeddingSchemaId":"arcface-w600k-mbf-r1:512"}"#
                 )
             }
-            return respondJSON(enrollBody.replacingOccurrences(of: "\"ineEnrolled\": false", with: "\"ineEnrolled\": true"))
+            return respondJSON(
+                """
+                {
+                  "enrolled":true,"subjectId":"person_demo_01","mode":"test","ineEnrolled":true,
+                  "documentStatus":"complete",
+                  "identityDocument":{
+                    "version":1,"status":"complete","model":"H","modelConfidence":0.94,
+                    "faceSimilarity":0.91,
+                    "ocr":{
+                      "curp":{"value":"GOCB900101HJCLRL09","confidence":0.97,"side":"front","valid":true},
+                      "cic":{"value":"012345678","confidence":0.95,"side":"back","valid":true},
+                      "claveElector":null,"nombre":null,"fechaNacimiento":null,"sexo":null,
+                      "domicilio":null,"seccion":null,"vigencia":null
+                    },
+                    "signatureAvailable":true,"warnings":[],"validatedAt":"2026-08-29T18:30:00Z"
+                  }
+                }
+                """
+            )
         }
         let api = try makeClient(transport: transport)
         let location = try LocationContext(
@@ -511,7 +529,7 @@ final class FaceCheckAPITests: XCTestCase {
         )
         let document = try IdentityDocument(front: Data("front".utf8), back: Data("back".utf8))
 
-        _ = try await api.attachIdentityDocument(
+        let result = try await api.attachIdentityDocument(
             subjectId: "person_demo_01",
             document: document,
             location: location
@@ -519,6 +537,9 @@ final class FaceCheckAPITests: XCTestCase {
         XCTAssertEqual(transport.lastRequest?.url?.absoluteString, "\(baseUrl)/attachIne")
         XCTAssertTrue(transport.lastBodyText.contains(#"name="ineFront""#))
         XCTAssertTrue(transport.lastBodyText.contains(#"name="ineBack""#))
+        XCTAssertEqual(result.identityDocument?.model, .h)
+        XCTAssertEqual(result.identityDocument?.ocr.cic?.value, "012345678")
+        XCTAssertEqual(result.identityDocument?.signatureAvailable, true)
 
         let validation = try await api.validateIneFront(
             subjectId: "person_demo_01",

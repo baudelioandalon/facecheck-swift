@@ -4,7 +4,7 @@ import Foundation
 /// the codes the SDK raises on its own before a request is ever sent.
 ///
 /// Keep in sync with the backend's error table, published at
-/// <https://facecheck.borealnetwork.org/docs/errores>. ``unknown`` exists so a
+/// <https://facecheck.com.mx/docs/errores>. ``unknown`` exists so a
 /// code added to the backend after an app shipped degrades to a generic message
 /// instead of crashing the parse — there is no update path for an SDK that
 /// already lives on someone's phone.
@@ -207,7 +207,7 @@ public enum FaceCheckErrorCode: String, Error, Sendable, CaseIterable, Hashable 
             // its own, and its whole job is to point a developer at the call
             // they got wrong — so it names the Swift call, not the Kotlin one.
             return "Falta el grant de enrolamiento. Tu backend debe firmarlo y pasarlo a "
-                + "enroll(grant:). Consulta https://facecheck.borealnetwork.org/docs/grants."
+                + "enroll(grant:). Consulta https://facecheck.com.mx/docs/grants."
         case .enrollmentGrantInvalid:
             return "El grant de enrolamiento no es válido: revisa la firma, el identificador, el "
                 + "modo (test/live), su vigencia, y que no se haya usado antes."
